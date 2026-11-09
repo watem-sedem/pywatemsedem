@@ -90,6 +90,9 @@ class PostProcess(Factory):
         self._vct_sedi_export_segments = None
         self._vct_sewer_in = None
         self._vct_sinks = None
+        self._erosion = None
+        self._deposition = None
+        self._sedi_out_cumulative = None
         self._vct_grass_strips = None
         self._vct_poi = None
         self._vct_buffers = None
@@ -3726,23 +3729,67 @@ class PostProcess(Factory):
             write_arr_as_rst(arr_ton, rst_out, "float32", self.rp.rasterio_profile)
             setattr(self, attr_name, self.raster_factory(rst_out, flag_mask=False))
 
-    def write_erosion_deposition_raster(self):
+    @property
+    def erosion(self):
+        """Return the erosion raster.
+
+        If the raster does not exist yet, it is created via
+        :meth:`split_watereros`.
+        """
+        if self._erosion is None:
+            self.split_watereros()
+        return self._erosion
+
+    @erosion.setter
+    def erosion(self, raster):
+        """Set the erosion raster.
+
+        Parameters
+        ----------
+        raster: pathlib.Path or str
+            Path to an existing erosion raster.
+        """
+        if self.mask is None:
+            self.mask = self.modelinput.mask.file_path
+        self._erosion = self.raster_factory(raster, flag_mask=False)
+
+    @property
+    def deposition(self):
+        """Return the deposition raster.
+
+        If the raster does not exist yet, it is created via
+        :meth:`split_watereros`.
+        """
+        if self._deposition is None:
+            self.split_watereros()
+        return self._deposition
+
+    @deposition.setter
+    def deposition(self, raster):
+        """Set the deposition raster.
+
+        Parameters
+        ----------
+        raster: pathlib.Path or str
+            Path to an existing deposition raster.
+        """
+        if self.mask is None:
+            self.mask = self.modelinput.mask.file_path
+        self._deposition = self.raster_factory(raster, flag_mask=False)
+
+    def split_watereros(self):
         """Split the watereros raster in an erosion and a deposition raster.
 
         In ``self.modeloutput.watereros_kg``, negative values are erosion and
         positive values are deposition. Both rasters hold positive values (kg)
         and zero elsewhere; nodata pixels remain nodata. The rasters are
-        written to ``self.postprocessing_folder`` and exposed as raster-factory
-        wrapped attributes:
+        written to ``self.postprocessing_folder`` and set as:
 
-        - ``self.erosion``: ``Erosion_kg.rst``, ``-watereros`` where
+        - :attr:`erosion`: ``Erosion_kg.rst``, ``-watereros`` where
           ``watereros < 0``
-        - ``self.deposition``: ``Deposition_kg.rst``, ``watereros`` where
+        - :attr:`deposition`: ``Deposition_kg.rst``, ``watereros`` where
           ``watereros > 0``
         """
-        if self.mask is None:
-            self.mask = self.modelinput.mask.file_path
-
         arr_watereros = self.modeloutput.watereros_kg.arr
         nodata = self.rp.nodata
         if pd.isna(nodata):
@@ -3758,7 +3805,73 @@ class PostProcess(Factory):
             arr = np.where(valid, arr, nodata)
             rst_out = self.postprocessing_folder / filename
             write_arr_as_rst(arr, rst_out, "float32", self.rp.rasterio_profile)
-            setattr(self, attr_name, self.raster_factory(rst_out, flag_mask=False))
+            setattr(self, attr_name, rst_out)
+
+    @property
+    def sedi_out_cumulative(self):
+        """Return the merged sedi_out and cumulative raster.
+
+        If the raster does not exist yet, it is created via
+        :meth:`merge_sedi_out_cumulative`, retaining all river segments.
+        """
+        if self._sedi_out_cumulative is None:
+            self.merge_sedi_out_cumulative()
+        return self._sedi_out_cumulative
+
+    @sedi_out_cumulative.setter
+    def sedi_out_cumulative(self, raster):
+        """Set the merged sedi_out and cumulative raster.
+
+        Parameters
+        ----------
+        raster: pathlib.Path or str
+            Path to an existing merged sedi_out and cumulative raster.
+        """
+        if self.mask is None:
+            self.mask = self.modelinput.mask.file_path
+        self._sedi_out_cumulative = self.raster_factory(raster, flag_mask=False)
+
+    def merge_sedi_out_cumulative(self, segments_to_retain=None):
+        """Merge the sedi_out and cumulative raster in one sediment flux raster.
+
+        ``self.modeloutput.sedi_out`` holds the outgoing sediment of every land
+        pixel and is zero in river pixels. ``self.modeloutput.cumulative``
+        holds the cumulative sediment load in every river pixel and is zero
+        on land. The sum of both gives one raster (kg) following the sediment
+        from the land pixels through the river network. Nodata pixels of
+        ``sedi_out`` remain nodata. The raster is written to
+        ``SediOut_cumulative_kg.rst`` in ``self.postprocessing_folder`` and
+        set as :attr:`sedi_out_cumulative`.
+
+        Parameters
+        ----------
+        segments_to_retain: list, optional
+            River segment ids (see ``self.modelinput.riversegments``) for which
+            the cumulative sediment load is retained. River pixels of other
+            segments get value zero. Default None, retaining all segments.
+        """
+        arr_sedi_out = self.modeloutput.sedi_out.arr
+        arr_cumulative = self.modeloutput.cumulative.arr
+        nodata = self.rp.nodata
+        if pd.isna(nodata):
+            valid = ~np.isnan(arr_sedi_out)
+            valid_cumulative = ~np.isnan(arr_cumulative)
+        else:
+            valid = arr_sedi_out != nodata
+            valid_cumulative = arr_cumulative != nodata
+
+        if segments_to_retain is not None:
+            arr_segments = self.modelinput.riversegments.arr
+            valid_cumulative &= np.isin(arr_segments, segments_to_retain)
+
+        arr = np.where(valid, arr_sedi_out, 0) + np.where(
+            valid_cumulative, arr_cumulative, 0
+        )
+        arr = np.where(valid, arr, nodata)
+        rst_out = self.postprocessing_folder / "SediOut_cumulative_kg.rst"
+        write_arr_as_rst(arr, rst_out, "float32", self.rp.rasterio_profile)
+
+        self.sedi_out_cumulative = rst_out
 
     def _element_ids(self, elements):
         """Return the element id per pixel of the model grid.
@@ -3883,8 +3996,8 @@ class PostProcess(Factory):
         of its source pixel multiplied by its ``part``. Next to this netto
         erosion and deposition, the gross erosion and deposition are the sums
         of the erosion and deposition of all pixels in the element
-        (``self.erosion`` and ``self.deposition``, see
-        :meth:`write_erosion_deposition_raster`, created if not yet available).
+        (:attr:`erosion` and :attr:`deposition`, created via
+        :meth:`split_watereros` if not yet available).
 
         Parameters
         ----------
@@ -3960,8 +4073,6 @@ class PostProcess(Factory):
         """
         nodata = self.rp.nodata
         arr_ids, valid = self._element_ids(elements)
-        if getattr(self, "erosion", None) is None:
-            self.write_erosion_deposition_raster()
 
         arr_sedi_out = _raster_values(self.modeloutput.sedi_out.arr, nodata)
         arr_sewer_in = _raster_values(self.modeloutput.sewer_in.arr, nodata)
@@ -4225,55 +4336,10 @@ class PostProcess(Factory):
     # (directly or indirectly) by postprocess.ipynb. These are reserved for
     # future workflow extensions or advanced use cases.
     #
-    # - merge_sedi_out_and_cumulative
     # - add_sediment_to_subcatchments
     # - identify_sinks_in_routing
     # - split_sewerin
     # - intersect_sedi_outparcels_with_subcatchments
-
-    def merge_sedi_out_and_cumulative(self, catchment_name, segments_to_retain=None):
-        """Merge SediOut.rst and Cumulative.rst rasters.
-
-        Merge SediOut.rst (sediment output on every land pixel) and
-        Cumulative.rst (sediment output in every river pixel).
-
-        It is possible to retain only certain river segments in the merged
-        raster. Segments not retained get value 0 in the result.
-
-        Parameters
-        ----------
-        catchment_name : str
-            Name of the catchment (used for output file naming).
-        segments_to_retain : list, optional
-            List of segment ids to retain in the analysis.
-        """
-        arr_sedi_out_nonriver, profile = load_raster(self.files["rst_sedi_out"])
-        arr_sedi_out_nonriver = np.where(
-            arr_sedi_out_nonriver != profile["nodata"], arr_sedi_out_nonriver, 0
-        )
-
-        arr_sedi_out_river, profile = load_raster(self.files["rst_cumulative"])
-        if segments_to_retain is None:
-            # take all river segments, i.e. everything not nodata
-            arr_sedi_out_river = np.where(
-                arr_sedi_out_river != profile["nodata"], arr_sedi_out_river, 0
-            )
-        else:
-            # take only river segments in list
-            arr_riversegm, _ = load_raster(self.files["rst_riviersegm"])
-            mask = np.in1d(arr_riversegm, segments_to_retain).reshape(
-                arr_riversegm.shape
-            )
-            arr_sedi_out_river = np.where(mask, arr_sedi_out_river, 0)
-        arr_sedi_out_total = np.where(
-            self.arr_bindomain == 1,
-            arr_sedi_out_river + arr_sedi_out_nonriver,
-            profile["nodata"],
-        )
-        rst_out = self.postprocessing_folder / f"SediOut_merged_{catchment_name}.tif"
-        write_arr_as_rst(
-            arr_sedi_out_total, rst_out, "float32", self.rp.rasterio_profile
-        )
 
     def add_sediment_to_subcatchments(self, vct_subcatchments):
         """Adds the sediment input of every river segment to the corresponding

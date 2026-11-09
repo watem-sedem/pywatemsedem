@@ -87,8 +87,8 @@ def _synthetic_postprocess():
         sewer_in=SimpleNamespace(arr=np.array([[0.0, 5.0, 0.0, 0.0]])),
         sedi_export=SimpleNamespace(arr=np.array([[0.0, 0.0, 0.0, 22.0]])),
     )
-    pp.erosion = SimpleNamespace(arr=np.array([[10.0, 20.0, 0.0, -9999.0]]))
-    pp.deposition = SimpleNamespace(arr=np.array([[0.0, 5.0, 3.0, -9999.0]]))
+    pp._erosion = SimpleNamespace(arr=np.array([[10.0, 20.0, 0.0, -9999.0]]))
+    pp._deposition = SimpleNamespace(arr=np.array([[0.0, 5.0, 3.0, -9999.0]]))
     return pp
 
 
@@ -519,10 +519,10 @@ def test_convert_output_rsts_to_ton(postprocess_obj):
         np.testing.assert_allclose(arr_ton[valid], arr_src[valid] / 1000.0, atol=1e-6)
 
 
-def test_write_erosion_deposition_raster(postprocess_obj):
-    """Test write_erosion_deposition_raster splits watereros in erosion/deposition."""
+def test_split_watereros(postprocess_obj):
+    """Test split_watereros splits watereros in erosion/deposition."""
 
-    result = postprocess_obj.write_erosion_deposition_raster()
+    result = postprocess_obj.split_watereros()
 
     assert result is None
 
@@ -554,6 +554,72 @@ def test_write_erosion_deposition_raster(postprocess_obj):
     np.testing.assert_allclose(
         erosion.arr[valid], np.where(arr_watereros < 0, -arr_watereros, 0)[valid]
     )
+
+
+def test_erosion_deposition_property(postprocess_obj):
+    """Test erosion and deposition properties are created on first access."""
+
+    assert postprocess_obj._erosion is None
+    assert postprocess_obj._deposition is None
+
+    # accessing one of both creates both rasters
+    deposition = postprocess_obj.deposition
+    assert postprocess_obj._erosion is not None
+    assert deposition.file_path == (
+        postprocess_obj.postprocessing_folder / "Deposition_kg.rst"
+    )
+    assert postprocess_obj.deposition is deposition
+
+
+def test_sedi_out_cumulative_property(postprocess_obj):
+    """Test sedi_out_cumulative property merges sedi_out and cumulative."""
+
+    assert postprocess_obj._sedi_out_cumulative is None
+
+    sedi_out_cumulative = postprocess_obj.sedi_out_cumulative
+    assert sedi_out_cumulative.file_path == (
+        postprocess_obj.postprocessing_folder / "SediOut_cumulative_kg.rst"
+    )
+    assert sedi_out_cumulative.file_path.exists()
+
+    nodata = postprocess_obj.rp.nodata
+    arr_out = sedi_out_cumulative.arr
+    arr_sedi_out = postprocess_obj.modeloutput.sedi_out.arr
+    arr_cumulative = postprocess_obj.modeloutput.cumulative.arr
+    river = postprocess_obj.modelinput.riversegments.arr > 0
+    valid = arr_sedi_out != nodata
+
+    # nodata is retained
+    np.testing.assert_array_equal(arr_out[~valid], nodata)
+
+    # land pixels hold sedi_out, river pixels hold cumulative
+    np.testing.assert_allclose(arr_out[valid & ~river], arr_sedi_out[valid & ~river])
+    np.testing.assert_allclose(arr_out[valid & river], arr_cumulative[valid & river])
+    assert np.any(arr_out[valid & river] > 0)
+
+
+def test_merge_sedi_out_cumulative_segments(postprocess_obj):
+    """Test merge_sedi_out_cumulative only retains the selected segments."""
+
+    arr_segments = postprocess_obj.modelinput.riversegments.arr
+    segment_ids = np.unique(arr_segments[arr_segments > 0])
+    retained = segment_ids[:2].tolist()
+
+    result = postprocess_obj.merge_sedi_out_cumulative(segments_to_retain=retained)
+
+    assert result is None
+
+    arr_out = postprocess_obj.sedi_out_cumulative.arr
+    arr_sedi_out = postprocess_obj.modeloutput.sedi_out.arr
+    arr_cumulative = postprocess_obj.modeloutput.cumulative.arr
+    valid = arr_sedi_out != postprocess_obj.rp.nodata
+    river = arr_segments > 0
+    in_retained = valid & np.isin(arr_segments, retained)
+    not_retained = valid & river & ~in_retained
+
+    np.testing.assert_allclose(arr_out[in_retained], arr_cumulative[in_retained])
+    np.testing.assert_array_equal(arr_out[not_retained], 0)
+    np.testing.assert_allclose(arr_out[valid & ~river], arr_sedi_out[valid & ~river])
 
 
 def test_calculate_sediment_balance_vector(postprocess_obj):
