@@ -4230,7 +4230,6 @@ class PostProcess(Factory):
     # - identify_sinks_in_routing
     # - split_sewerin
     # - intersect_sedi_outparcels_with_subcatchments
-    # - assign_values_df_summary
 
     def merge_sedi_out_and_cumulative(self, catchment_name, segments_to_retain=None):
         """Merge SediOut.rst and Cumulative.rst rasters.
@@ -4488,59 +4487,6 @@ class PostProcess(Factory):
             "float32",
             profile,
         )
-
-    def assign_values_df_summary(
-        self, df_summary, index, bekken, bekken_id, summary_values, unit="ton"
-    ):
-        """Assign values of summary to the summary dataframe
-
-        Parameters
-        ----------
-        df_summary: pandas.DataFrame
-            Dataframe holding all summary values
-        index: int
-            Row index to write summary values to
-        bekken: str
-            Name of the (sub)catchemnt
-        bekken_id: int
-            Id of the bekken
-        summary_values: dict
-
-            - *erosion* (float): amount of netto erosion (watererosion < 0)
-            - *deposition* (float): amount of netto deposition (watererosion >
-              0)
-            - *river* (float): amount of sediment load to river.
-            - *outside_domain* (float): amount of sediment routed out of
-              boundaries catchment
-            - *buffers* (float): amount of sediment trapped in buffers.
-            - *endpoints* (float): amount of sediment load to endpoints.
-
-        unit: str, optional
-            'ton' or 'kg'
-
-        Returns
-        -------
-        df_summary: pandas.DataFrame
-            updated dataframe holding all summary values
-        """
-        if unit == "kg":
-            unit = 1
-        if unit == "ton":
-            unit = 1000
-
-        df_summary.loc[index, "erosie"] = -summary_values["erosion"] / unit
-        df_summary.loc[index, "sedimentatie"] = summary_values["deposition"] / unit
-        df_summary.loc[index, "rivier"] = summary_values["river"] / unit
-        df_summary.loc[index, "waterloop"] = summary_values["river"] / unit
-        df_summary.loc[index, "doorvoerratio"] = (
-            -summary_values["river"] / summary_values["erosion"]
-        )
-        df_summary.loc[index, "buiten_domein"] = summary_values["outside_domain"] / unit
-        df_summary.loc[index, "buffers"] = summary_values["buffers"] / unit
-        df_summary.loc[index, "bekken"] = bekken
-        df_summary.loc[index, "bekken_id"] = bekken_id
-
-        return df_summary
 
 
 def _raster_values(arr, nodata):
