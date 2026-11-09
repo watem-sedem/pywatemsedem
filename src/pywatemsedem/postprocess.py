@@ -1,6 +1,6 @@
 import logging
-import os
 import shutil
+import tempfile
 import warnings
 from pathlib import Path
 
@@ -12,7 +12,6 @@ import shapely
 from pywatemsedem.catchment import Catchment
 from pywatemsedem.defaults import SAGA_FLAGS
 from pywatemsedem.geo.factory import Factory
-from pywatemsedem.geo.rasterproperties import RasterProperties
 from pywatemsedem.geo.utils import (
     create_filename,
     execute_saga,
@@ -93,13 +92,12 @@ class PostProcess(Factory):
         self._erosion = None
         self._deposition = None
         self._sedi_out_cumulative = None
+        self._subcatchment_cache = {}
         self._vct_grass_strips = None
         self._vct_poi = None
         self._vct_buffers = None
         self._vct_priority_subcatchments = None
         self._vct_priority_points = None
-        self._vct_point = None
-        self._vct_points_dummy = {}
 
         # general
         self.ini = Path(ini)
@@ -138,70 +136,6 @@ class PostProcess(Factory):
         out_dir = self.postprocessing_folder / dirname
         out_dir.mkdir(parents=True, exist_ok=True)
         return out_dir
-
-    def _point_target_output_dir(self, parent_property_name):
-        """Resolve output folder for point-target subcatchment workflows.
-
-        Parameters
-        ----------
-        parent_property_name : str
-            Name of the parent vector property (e.g. ``"vct_poi"``,
-            ``"vct_priority_points"``). Used to determine the appropriate
-            workflow subfolder.
-
-        Returns
-        -------
-        pathlib.Path
-            Output directory for the workflow.
-        """
-        if parent_property_name == "vct_poi":
-            return self._workflow_subdir("poi")
-        if parent_property_name == "vct_priority_points":
-            return self._workflow_subdir("priority")
-        return self.postprocessing_folder
-
-    def _relocate_vector(self, vector_obj, target_dir, filename=None):
-        """Write a vector object's file to ``target_dir``, optionally renamed.
-
-        Copies ``vector_obj``'s current geodata to ``target_dir`` (as
-        ``filename``, or its current file name if not given), removes the
-        old file, and returns a freshly-loaded vector object pointing at
-        the new location. A no-op if the vector is already there.
-
-        Parameters
-        ----------
-        vector_obj : object
-            Vector object exposing ``.geodata`` and ``.file_path``.
-        target_dir : str or pathlib.Path
-            Directory the vector should end up in.
-        filename : str, optional
-            New file name. If ``None``, keeps the current file name.
-
-        Returns
-        -------
-        object
-            Vector object loaded from the new, relocated file path.
-        """
-        old_path = Path(vector_obj.file_path)
-        new_path = Path(target_dir) / (filename or old_path.name)
-        if new_path.resolve() == old_path.resolve():
-            return vector_obj
-
-        geom_type_map = {
-            "Point": "Point",
-            "MultiPoint": "Point",
-            "LineString": "LineString",
-            "MultiLineString": "LineString",
-            "Polygon": "Polygon",
-            "MultiPolygon": "Polygon",
-        }
-        geometry_type = geom_type_map[vector_obj.geodata.geom_type.iloc[0]]
-
-        self._unlink_vector_dataset(new_path)
-        vector_obj.geodata.to_file(new_path, spatial_index="YES")
-        self._unlink_vector_dataset(old_path)
-
-        return self.vector_factory(new_path, geometry_type, flag_clip=False)
 
     def _set_vector_from_input(
         self,
@@ -1492,86 +1426,6 @@ class PostProcess(Factory):
         )
         return vct_buffers
 
-    def identify_subcatchments_to_buffers(self):
-        """Define the separate subcatchments to the buffer outlets.
-
-        See :func:`pywatemsedem.postprocess._identify_subcatchments_to_target_ids`
-        """
-        vct_buffers = self.vct_buffers
-
-        routing_nonriver = self.routing_non_river.file_path
-        if not routing_nonriver.exists():
-            self.remove_river_routing()
-
-        arr_buffers = self.modelinput.buffers.arr.astype(np.int64)
-        unique_ids = np.unique(arr_buffers[arr_buffers > 0])
-        exid_offset = 2**14
-
-        # WaTEM/SEDEM buffer maps can encode buffer body as id+2**14 and
-        # outlet cells as plain id; for delineation we need the outlet ids.
-        if np.any(unique_ids > exid_offset):
-            outlet_ids = unique_ids[(unique_ids > 0) & (unique_ids <= exid_offset)]
-        else:
-            outlet_ids = unique_ids
-
-        if outlet_ids.size == 0:
-            msg = "No buffer outlet ids found in modelinput buffers raster."
-            raise ValueError(msg)
-
-        nodata = self.rp.nodata
-        arr_buffer_outlets = np.where(
-            np.isin(arr_buffers, outlet_ids),
-            arr_buffers,
-            nodata,
-        ).astype(np.float32)
-
-        buffer_dir = self._workflow_subdir("buffers")
-        rst_buffer_outlets = buffer_dir / "buffers_outlet_ids.rst"
-        write_arr_as_rst(
-            arr_buffer_outlets,
-            rst_buffer_outlets,
-            arr_buffer_outlets.dtype,
-            self.rp.rasterio_profile,
-        )
-
-        _, vct_subcatchments = _identify_subcatchments_to_target_ids(
-            rst_buffer_outlets,
-            routing_nonriver,
-            buffer_dir,
-            self.rp,
-            tag="subcatchments_to_buffers",
-        )
-
-        gdf_subcatchments = gpd.read_file(vct_subcatchments)
-        if "VALUE" in gdf_subcatchments.columns:
-            gdf_subcatchments["id"] = pd.to_numeric(
-                gdf_subcatchments["VALUE"],
-                errors="coerce",
-            ).astype("Int64")
-            gdf_subcatchments = gdf_subcatchments.drop(columns=["VALUE"])
-        elif "id" not in gdf_subcatchments.columns:
-            msg = "Buffer subcatchments output does not contain 'VALUE' or 'id'."
-            raise ValueError(msg)
-
-        # `buffer_dir` only ever holds intermediate delineation helper files
-        # (the raster of outlet ids, SAGA outputs): the final result is
-        # written directly to the main postprocessing folder, named after
-        # the buffers vector, and the now-empty (of anything meaningful)
-        # helper folder is removed.
-        subcatchments_name = f"{vct_buffers.file_path.stem}_subcatchments.shp"
-        vct_subcatchments = self.postprocessing_folder / subcatchments_name
-        self._unlink_vector_dataset(vct_subcatchments)
-        gdf_subcatchments.to_file(vct_subcatchments, spatial_index="YES")
-        vct_buffers.vct_subcatchments = self.vector_factory(
-            Path(vct_subcatchments),
-            "Polygon",
-            flag_clip=False,
-        )
-        self._attach_buffer_subcatchments_plot(vct_buffers)
-        shutil.rmtree(buffer_dir, ignore_errors=True)
-
-        return vct_subcatchments
-
     def _infer_point_id_column(self, gdf, requested=None):
         """Infer a point id column from a point GeoDataFrame.
 
@@ -2394,10 +2248,10 @@ class PostProcess(Factory):
             subcatchments_for_plot = subcatchments_obj
             if hide_largest and len(subcatchments_obj.geodata) > 1:
                 gdf_plot = subcatchments_obj.geodata.copy()
-                if "AREA_HA" in gdf_plot.columns:
-                    areas = gdf_plot["AREA_HA"]
+                if "area" in gdf_plot.columns:
+                    areas = gdf_plot["area"]
                 else:
-                    areas = gdf_plot.geometry.area / 10000.0
+                    areas = gdf_plot.geometry.area
                 gdf_plot = gdf_plot.loc[areas < areas.max()].copy()
                 if not gdf_plot.empty:
                     subcatchments_for_plot = SimpleNamespace(geodata=gdf_plot)
@@ -2517,207 +2371,6 @@ class PostProcess(Factory):
 
         return target_vector_obj, target_name, parent_property_name
 
-    def _register_dummy_point_on_self(
-        self,
-        parent_property_name,
-        point_id,
-        vct_point,
-    ):
-        """Register a one-point dummy vector as a property on self.
-
-        Parameters
-        ----------
-        parent_property_name : str or None
-            Parent property name (e.g. ``"vct_poi"``,
-            ``"vct_priority_points"``). Used to construct the attribute name.
-        point_id : int
-            ID of the point.
-        vct_point : object
-            Vector object for the single point.
-
-        Returns
-        -------
-        str
-            Attribute name under which the vector was registered.
-        """
-        parent_name = parent_property_name or "points"
-        attr_name = f"vct_point_{parent_name}_{int(point_id)}"
-        setattr(self, attr_name, vct_point)
-        self._vct_point = vct_point
-        self._vct_points_dummy[attr_name] = vct_point
-        return attr_name
-
-    def _cleanup_dummy_point_properties(self, attr_names=None):
-        """Remove temporary one-point dummy vector attributes from self.
-
-        Parameters
-        ----------
-        attr_names : list of str, optional
-            Attribute names to remove. If ``None``, all dummy point
-            attributes are removed.
-        """
-        if attr_names is None:
-            attr_names = list(self._vct_points_dummy.keys())
-
-        for attr_name in attr_names:
-            if hasattr(self, attr_name):
-                delattr(self, attr_name)
-            self._vct_points_dummy.pop(attr_name, None)
-
-        self._vct_point = None
-
-    def _ensure_unique_priority_target_ids(self):
-        """Ensure priority points have a unique integer ``id`` column.
-
-        The ids are assigned as 1..N in decreasing priority order.
-        """
-        points_obj = self.vct_priority_points
-        gdf_points = points_obj.geodata.copy().reset_index(drop=True)
-
-        source_col = None
-        for candidate in ["source_value", "source_val"]:
-            if candidate in gdf_points.columns:
-                source_col = candidate
-                break
-
-        if source_col is not None:
-            order_col = pd.to_numeric(gdf_points[source_col], errors="coerce").fillna(
-                -np.inf
-            )
-            gdf_points = gdf_points.assign(_order_val=order_col).sort_values(
-                ["_order_val"],
-                ascending=[False],
-            )
-
-        gdf_points["id"] = np.arange(1, len(gdf_points) + 1, dtype=int)
-        gdf_points = gdf_points.drop(
-            columns=[
-                c
-                for c in ["target_id", "priority_i", "priority_id", "_order_val"]
-                if c in gdf_points.columns
-            ]
-        )
-
-        points_path = Path(points_obj.file_path)
-        self._unlink_vector_dataset(points_path)
-        gdf_points.to_file(points_path, spatial_index="YES")
-
-        # The file write above is required as input for the SAGA-based
-        # subcatchment delineation that follows. The in-memory object can be
-        # updated directly, avoiding a full reload (read + CRS/geometry checks)
-        # of the file we just wrote.
-        points_obj.geodata = gdf_points
-
-    def _aggregate_dummy_point_subcatchments(
-        self,
-        points_vector_obj,
-        target_name,
-        tag,
-        point_vectors=None,
-        output_dir=None,
-    ):
-        """Aggregate individual point subcatchments and attach to parent points.
-
-        Parameters
-        ----------
-        points_vector_obj : object
-            Parent point vector object.
-        target_name : str
-            Name of the target used for output file naming.
-        tag : str
-            Output tag for file naming.
-        point_vectors : list of object, optional
-            Individual point vector objects with subcatchments. If ``None``,
-            retrieves from ``points_vector_obj.vct_points_individual``.
-        output_dir : str or pathlib.Path, optional
-            Directory for aggregated output. If ``None``, uses
-            ``postprocessing_folder``.
-
-        Returns
-        -------
-        pathlib.Path
-            Path to the aggregated subcatchments vector.
-
-        Raises
-        ------
-        ValueError
-            If no dummy point vectors or subcatchments are available.
-        """
-        if point_vectors is None:
-            point_vectors = getattr(points_vector_obj, "vct_points_individual", [])
-
-        if not point_vectors:
-            msg = "No dummy point vectors available to aggregate subcatchments."
-            raise ValueError(msg)
-
-        subcatchment_gdfs = []
-        for vct_point in point_vectors:
-            if getattr(vct_point, "vct_subcatchments", None) is None:
-                continue
-            gdf_point_sub = vct_point.vct_subcatchments.geodata.copy()
-            point_id = getattr(vct_point, "point_id", None)
-            if point_id is None:
-                point_id_column = self._infer_point_id_column(vct_point.geodata)
-                point_id = int(vct_point.geodata.iloc[0][point_id_column])
-
-            # Persist a stable coupling key between point and subcatchment.
-            gdf_point_sub["id"] = int(point_id)
-            gdf_point_sub = gdf_point_sub.drop(
-                columns=[
-                    c for c in ["target_id", "VALUE"] if c in gdf_point_sub.columns
-                ]
-            )
-            subcatchment_gdfs.append(gdf_point_sub)
-
-        if not subcatchment_gdfs:
-            msg = "No subcatchments found on dummy point vectors to aggregate."
-            raise ValueError(msg)
-
-        gdf_subcatchments = gpd.GeoDataFrame(
-            pd.concat(subcatchment_gdfs, ignore_index=True),
-            geometry="geometry",
-            crs=subcatchment_gdfs[0].crs,
-        )
-
-        # One target id can produce multiple polygon parts; dissolve by id so
-        # each target appears only once in the coupled subcatchments vector.
-        dissolve_column = "id"
-        if dissolve_column in gdf_subcatchments.columns:
-            gdf_subcatchments = gdf_subcatchments.dissolve(
-                by=dissolve_column,
-                as_index=False,
-            )
-
-        out_dir = output_dir or self.postprocessing_folder
-        vct_subcatchments = out_dir / f"{target_name}_{tag}.shp"
-        self._unlink_vector_dataset(vct_subcatchments)
-        gdf_subcatchments.to_file(vct_subcatchments, spatial_index="YES")
-
-        points_vector_obj.vct_subcatchments = self.vector_factory(
-            Path(vct_subcatchments),
-            "Polygon",
-            flag_clip=False,
-        )
-        self._attach_subcatchments_plot(points_vector_obj)
-
-        # Keep only the aggregated subcatchments output: remove per-point
-        # individual subcatchment shapefiles created during delineation.
-        for vct_point in point_vectors:
-            sub_obj = getattr(vct_point, "vct_subcatchments", None)
-            if sub_obj is None or not hasattr(sub_obj, "file_path"):
-                continue
-            self._unlink_vector_dataset(Path(sub_obj.file_path))
-            vct_point.vct_subcatchments = None
-
-        # Remove stale individual subcatchment outputs from previous runs,
-        # while keeping the aggregated result.
-        self._remove_individual_subcatchment_shapefiles(
-            out_dir,
-            keep_paths=[vct_subcatchments],
-        )
-
-        return vct_subcatchments
-
     def _attach_subcatchments_plot(self, points_vector_obj):
         """Attach a convenience ``plot()`` to the coupled subcatchments vector.
 
@@ -2792,327 +2445,278 @@ class PostProcess(Factory):
         elif vector_path.exists():
             vector_path.unlink()
 
-    def _remove_individual_subcatchment_shapefiles(self, folder, keep_paths=None):
-        """Remove individual ``subcatchments_*.shp`` files in a folder.
+    def _delineate_target_ids(self, arr_target_ids, routing_table, individually=True):
+        """Delineate the subcatchments draining to target pixels.
+
+        The subcatchments are delineated with SAGA-GIS (see
+        :func:`pywatemsedem.io.modeloutput.define_subcatchments_saga`) on the
+        given routing table. Subcatchments delineated individually are cached
+        per routing table (and its modification time) and target pixels, so
+        delineating the same target again (e.g. the priority points, see
+        :meth:`identify_priority_areas`) does not run SAGA-GIS again.
 
         Parameters
         ----------
-        folder : str or pathlib.Path
-            Folder path to search for subcatchment shapefiles.
-        keep_paths : list of str or pathlib.Path, optional
-            File paths to preserve (not delete).
-        """
-        folder = Path(folder)
-        if not folder.exists():
-            return
-
-        keep_resolved = set()
-        if keep_paths is not None:
-            for keep in keep_paths:
-                if keep is None:
-                    continue
-                try:
-                    keep_resolved.add(Path(keep).resolve())
-                except Exception:
-                    continue
-
-        for shp in folder.glob("subcatchments_*.shp"):
-            shp_resolved = shp.resolve()
-            if shp_resolved in keep_resolved:
-                continue
-            self._unlink_vector_dataset(shp)
-
-    def _make_dummy_point_vector(
-        self,
-        points_vector_obj,
-        point_index,
-        id_column,
-        tag,
-        output_dir=None,
-    ):
-        """Create a one-point vector object used for single-point delineation.
-
-        Parameters
-        ----------
-        points_vector_obj : object
-            Source point vector object.
-        point_index : int
-            Index of the point to extract.
-        id_column : str
-            Column name containing point ids.
-        tag : str
-            Output tag for file naming.
-        output_dir : str or pathlib.Path, optional
-            Directory for output. If ``None``, uses ``postprocessing_folder``.
+        arr_target_ids: numpy.ndarray
+            Target id per pixel of the model grid. Only pixels with a positive
+            id are targets, a target can consist of multiple pixels.
+        routing_table: pathlib.Path
+            Routing table to delineate with (e.g. ``routing_non_river``).
+        individually: bool, default True
+            If True, the subcatchment of every target is delineated separately,
+            i.e. the full upstream area of the target, independent of the
+            other targets. Subcatchments can be nested. If False, all
+            subcatchments are delineated at once and every pixel belongs to
+            the first target it drains to, i.e. the direct drainage area of
+            the target. Subcatchments do not overlap.
 
         Returns
         -------
-        object
-            Vector object for a single point with ``point_id`` and
-            ``vct_subcatchments`` attributes.
+        gdf_subcatchments: geopandas.GeoDataFrame
+            One (multi)polygon per target with an ``id`` column (target id).
+        masks: dict
+            Boolean array per target id, True for the pixels of the
+            subcatchment of the target.
         """
-        gdf_point = points_vector_obj.geodata.iloc[[point_index]].copy()
-        point_id = int(gdf_point.iloc[0][id_column])
-
-        output_root = output_dir or self.postprocessing_folder
-        tempfolder = output_root / "point_targets"
-        tempfolder.mkdir(parents=True, exist_ok=True)
-
-        point_name = Path(points_vector_obj.file_path).stem
-        point_path = tempfolder / f"{point_name}_{tag}_point_{point_id}.shp"
-        self._unlink_vector_dataset(point_path)
-        gdf_point.to_file(point_path, spatial_index="YES")
-
-        vct_point = self.vector_factory(
-            point_path,
-            "Point",
-            flag_clip=False,
-        )
-        self._ensure_vector_id_column(vct_point)
-        vct_point.vct_subcatchments = None
-        vct_point.point_id = point_id
-
-        return vct_point
-
-    def identify_subcatchment(
-        self,
-        target_input,
-        id_column=None,
-        tag="subcatchment_to_target",
-        output_dir=None,
-        routing_table=None,
-    ):
-        """Identify one subcatchment draining to one point target.
-
-        Parameters
-        ----------
-        target_input: str, pathlib.Path or vector object
-            Point vector input that must contain exactly one point.
-            A ``vct_*`` property name is supported as well.
-        id_column: str, optional
-            Field name in the point vector containing the target id.
-        tag: str, default "subcatchment_to_target"
-            Output tag used for naming intermediate and output files.
-        output_dir: str or pathlib.Path, optional
-            Output directory. If ``None``, uses ``postprocessing_folder``.
-        routing_table: str or pathlib.Path, optional
-            Routing table to delineate with. If ``None``, uses
-            ``routing_non_river``.
-
-        Returns
-        -------
-        pathlib.Path
-            Path to ``vct_subcatchments``.
-        """
-        if routing_table is not None:
-            routing_nonriver = Path(routing_table)
-        else:
-            routing_nonriver = self.routing_non_river.file_path
-            if not routing_nonriver.exists():
-                self.remove_river_routing()
-
-        target_vector_obj, target_name, _ = self._resolve_point_vector_target(
-            target_input
-        )
-        target_id_column = self._infer_point_id_column(
-            target_vector_obj.geodata, id_column
-        )
-
-        if len(target_vector_obj.geodata) != 1:
-            msg = (
-                "'identify_subcatchment' expects exactly one point. "
-                "Use 'identify_subcatchments' for point collections."
-            )
+        nodata = self.rp.nodata
+        arr_target_ids = np.asarray(arr_target_ids, dtype=np.float64)
+        valid = np.isfinite(arr_target_ids) & (arr_target_ids > 0)
+        if not pd.isna(nodata):
+            valid &= arr_target_ids != nodata
+        target_ids = np.unique(arr_target_ids[valid]).astype(np.int64)
+        if target_ids.size == 0:
+            msg = "No targets (positive ids) found to delineate subcatchments for."
             raise ValueError(msg)
 
-        out_dir = output_dir or self.postprocessing_folder
+        routing_table = Path(routing_table)
+        routing_key = (str(routing_table.resolve()), routing_table.stat().st_mtime_ns)
+        # geometry and flat pixel indices of the subcatchment per target id
+        subcatchments = {}
+        groups = []
+        for i in target_ids if individually else []:
+            key = (*routing_key, *np.flatnonzero(valid & (arr_target_ids == i)))
+            if key in self._subcatchment_cache:
+                subcatchments[int(i)] = self._subcatchment_cache[key]
+            else:
+                groups.append(([i], key))
+        if not individually:
+            groups.append((target_ids, None))
 
-        arr_target_ids = target_vector_obj.rasterize(
-            self.modelinput.compositelanduse.file_path,
-            self.epsg,
-            col=target_id_column,
-            dtype_raster="integer",
-            nodata=self.rp.nodata,
-            gdal=False,
-        )
-        rst_target_ids = out_dir / f"{target_name}_{tag}_ids.rst"
-        write_arr_as_rst(
-            arr_target_ids,
-            rst_target_ids,
-            np.int32,
-            self.rp.rasterio_profile,
-        )
+        with tempfile.TemporaryDirectory(dir=self.postprocessing_folder) as workdir:
+            workdir = Path(workdir)
+            for ids, key in groups:
+                tag = str(ids[0]) if individually else "all"
+                arr_targets = np.where(
+                    valid & np.isin(arr_target_ids, ids), arr_target_ids, nodata
+                ).astype(np.float32)
+                rst_targets = workdir / f"targets_{tag}.rst"
+                write_arr_as_rst(
+                    arr_targets, rst_targets, np.float32, self.rp.rasterio_profile
+                )
+                rst_subcatchments, vct_subcatchments = define_subcatchments_saga(
+                    rst_targets, routing_table, workdir, self.rp.gdal_profile, tag=tag
+                )
+                gdf = gpd.read_file(vct_subcatchments)
+                arr_subcatchments, _ = load_raster(rst_subcatchments)
+                for i in ids:
+                    # one target can produce multiple polygon parts
+                    subcatchments[int(i)] = (
+                        gdf.loc[gdf["VALUE"] == i].union_all(),
+                        np.flatnonzero(arr_subcatchments == i),
+                    )
+                if key is not None:
+                    self._subcatchment_cache[key] = subcatchments[int(ids[0])]
 
-        _, vct_subcatchments = _identify_subcatchments_to_target_ids(
-            rst_target_ids,
-            routing_nonriver,
-            out_dir,
-            self.rp,
-            tag=tag,
+        ids = sorted(subcatchments)
+        gdf_subcatchments = gpd.GeoDataFrame(
+            {"id": np.array(ids, dtype=np.int64)},
+            geometry=[subcatchments[i][0] for i in ids],
+            crs=self.rp.gdal_profile["epsg"],
         )
-
-        target_vector_obj.vct_subcatchments = self.vector_factory(
-            Path(vct_subcatchments),
-            "Polygon",
-            flag_clip=False,
-        )
-        point_id = int(target_vector_obj.geodata.iloc[0][target_id_column])
-        gdf_subcatchments = target_vector_obj.vct_subcatchments.geodata.copy()
-        gdf_subcatchments["id"] = point_id
-        gdf_subcatchments = gdf_subcatchments.drop(
-            columns=[
-                c for c in ["target_id", "VALUE"] if c in gdf_subcatchments.columns
-            ]
-        )
-        self._unlink_vector_dataset(Path(vct_subcatchments))
-        gdf_subcatchments.to_file(vct_subcatchments, spatial_index="YES")
-        target_vector_obj.vct_subcatchments = self.vector_factory(
-            Path(vct_subcatchments),
-            "Polygon",
-            flag_clip=False,
-        )
-        self._attach_subcatchments_plot(target_vector_obj)
-
-        return vct_subcatchments
+        masks = {}
+        for i in ids:
+            mask = np.zeros(arr_target_ids.shape, dtype=bool)
+            mask.flat[subcatchments[i][1]] = True
+            masks[i] = mask
+        return gdf_subcatchments, masks
 
     def identify_subcatchments(
         self,
         target_input,
-        target_type="points",
+        individually=True,
         id_column=None,
         routing_table=None,
-        cleanup_workspace=True,
     ):
-        """Identify subcatchments draining to point targets.
+        """Identify the subcatchments draining to points.
 
         Parameters
         ----------
         target_input: str, pathlib.Path or vector object
             Point vector input. Preferred usage is a ``vct_*`` property name,
-            for example ``"vct_poi"`` or ``"vct_priority_points"``.
-        target_type: str, default "points"
-            Legacy argument retained for compatibility. Only ``"points"`` is
-            supported in this method.
+            for example ``"vct_poi"`` or ``"vct_priority_points"``. For
+            ``"vct_buffers"``, the points are the buffer outlet pixels of
+            ``self.modelinput.buffers``.
+        individually: bool, default True
+            If True, the subcatchment of every point is its full upstream area,
+            independent of the other points, so subcatchments can be nested
+            (e.g. POI). If False, the subcatchment of every point is its direct
+            drainage area, i.e. every pixel belongs to the first point it
+            drains to, so subcatchments do not overlap (e.g. buffers). See
+            :meth:`_delineate_target_ids`.
         id_column: str, optional
-            Field name in point vector used as subcatchment id.
+            Field name in point vector used as subcatchment id. Not used for
+            ``"vct_buffers"``, where the buffer id is the subcatchment id.
         routing_table: str or pathlib.Path, optional
             Routing table to delineate with. If ``None``, uses
             ``routing_non_river``.
-        cleanup_workspace: bool, default True
-            If ``True``, move the final aggregated subcatchments to the main
-            postprocessing folder and delete the per-workflow working
-            subfolder (holding intermediate delineation files) once done.
-            Set to ``False`` when calling repeatedly against the same
-            workspace (e.g. priority-area delineation's retry loop), which
-            handles its own, single final cleanup instead.
 
         Returns
         -------
         pathlib.Path
             Path to ``vct_subcatchments``, named
-            ``<points vector stem>_subcatchments.shp``.
+            ``<vector stem>_subcatchments.shp``, also attached to the vector
+            object as ``vct_subcatchments``.
 
         Notes
         -----
-        This method is the multi-point orchestrator and creates a one-point
-        dummy vector per input point. Each dummy point receives its own
-        ``vct_subcatchments`` attribute. All individual
-        subcatchments are then aggregated and attached to the input points
-        vector object as ``vct_subcatchments``.
+        Every subcatchment holds its sediment balance (see
+        :meth:`calculate_sediment_balance`), computed on the pixels of the
+        subcatchment:
+
+        - *id* (int): point id
+        - *area* (float): area of the subcatchment (m²)
+        - *npixels* (int): number of pixels of the subcatchment
+        - *sedi_in* (float): sediment flowing into the subcatchment from
+          pixels outside it (kg), e.g. pixels routing part of their sediment
+          to a second target in the subcatchment
+        - *sedi_out* (float): sediment flowing out of the subcatchment (kg),
+          i.e. the sediment delivered to the point
+        - *sdout_ha* (float): ``sedi_out`` per hectare subcatchment (ton/ha)
+        - *sedi_exp* (float): sediment exported to the river in the
+          subcatchment (kg)
+        - *sewer_in* (float): sediment entering the sewer in the subcatchment
+          (kg)
+        - *erosion*, *deposition* (float): netto erosion and deposition of the
+          subcatchment (kg)
+        - *gross_eros*, *gross_depo* (float): sum of the erosion and deposition
+          of all pixels in the subcatchment (kg)
+
+        The estimated sediment trapping efficiency is not included, as it is
+        not meaningful for a subcatchment. With ``individually=False``, the
+        subcatchment of a point only holds its direct drainage area, so
+        ``sedi_in`` includes the sediment flowing in from the subcatchments of
+        the upstream points.
         """
-        target_type_key = str(target_type).strip().lower()
-        if target_type_key != "points":
-            msg = (
-                "'identify_subcatchments' now only supports point targets. "
-                "Use 'identify_subcatchments_to_buffers' for buffer-based flow."
-            )
-            raise ValueError(msg)
+        if routing_table is None:
+            routing_table = self.routing_non_river.file_path
+            if not routing_table.exists():
+                self.remove_river_routing()
 
-        # Only used to name intermediate/per-point staging files (which live
-        # in a working subfolder removed at the end); irrelevant to callers.
-        tag = "subcatchments_to_targets"
-
-        points_vector_obj, target_name, parent_property_name = (
-            self._resolve_point_vector_target(target_input)
-        )
-        output_dir = self._point_target_output_dir(parent_property_name)
-        target_id_column = self._infer_point_id_column(
-            points_vector_obj.geodata, id_column
-        )
-
-        if len(points_vector_obj.geodata) == 1:
-            self.identify_subcatchment(
-                points_vector_obj,
-                id_column=target_id_column,
-                tag=tag,
-                output_dir=output_dir,
-                routing_table=routing_table,
+        if target_input == "vct_buffers":
+            vector_obj = self.vct_buffers
+            # WaTEM/SEDEM buffer maps encode the buffer body as id + 2^14 and
+            # the outlet pixels as id, only the outlets are targets.
+            arr_buffers = self.modelinput.buffers.arr.astype(np.int64)
+            arr_target_ids = np.where(
+                (arr_buffers > 0) & (arr_buffers <= 2**14), arr_buffers, 0
             )
         else:
-            point_vectors = []
-            registered_dummy_attrs = []
-
-            try:
-                for point_index in range(len(points_vector_obj.geodata)):
-                    vct_point = self._make_dummy_point_vector(
-                        points_vector_obj,
-                        point_index,
-                        target_id_column,
-                        tag,
-                        output_dir=output_dir,
-                    )
-                    point_id = int(vct_point.geodata.iloc[0][target_id_column])
-                    point_tag = f"{tag}_{point_id}"
-
-                    self.identify_subcatchment(
-                        vct_point,
-                        id_column=target_id_column,
-                        tag=point_tag,
-                        output_dir=output_dir,
-                        routing_table=routing_table,
-                    )
-
-                    attr_name = self._register_dummy_point_on_self(
-                        parent_property_name,
-                        point_id,
-                        vct_point,
-                    )
-                    registered_dummy_attrs.append(attr_name)
-                    point_vectors.append(vct_point)
-
-                points_vector_obj.vct_points_individual = point_vectors
-                self._aggregate_dummy_point_subcatchments(
-                    points_vector_obj,
-                    target_name,
-                    tag,
-                    point_vectors=point_vectors,
-                    output_dir=output_dir,
+            vector_obj, _, _ = self._resolve_point_vector_target(target_input)
+            id_column = self._infer_point_id_column(vector_obj.geodata, id_column)
+            arr_target_ids = vector_obj.rasterize(
+                self.modelinput.compositelanduse.file_path,
+                self.epsg,
+                col=id_column,
+                dtype_raster="integer",
+                nodata=self.rp.nodata,
+                gdal=False,
+            )
+            point_ids = vector_obj.geodata[id_column].astype(np.int64)
+            missing = set(point_ids) - set(np.unique(arr_target_ids).astype(np.int64))
+            if missing:
+                msg = (
+                    f"Points with id {sorted(missing)} are outside the model domain "
+                    "or share a model pixel with another point, no subcatchment "
+                    "can be delineated for them."
                 )
+                raise ValueError(msg)
 
-            finally:
-                self._cleanup_dummy_point_properties(registered_dummy_attrs)
-
-        # The subcatchments vector is always named after its points vector,
-        # regardless of `tag` (which only affects intermediate file names).
-        subcatchments_name = (
-            f"{Path(points_vector_obj.file_path).stem}_subcatchments.shp"
+        gdf_subcatchments, masks = self._delineate_target_ids(
+            arr_target_ids, Path(routing_table), individually=individually
         )
-        target_dir = self.postprocessing_folder if cleanup_workspace else output_dir
-        points_vector_obj.vct_subcatchments = self._relocate_vector(
-            points_vector_obj.vct_subcatchments, target_dir, filename=subcatchments_name
+        gdf_subcatchments = gdf_subcatchments.merge(
+            self._subcatchment_sediment_balance(masks, individually),
+            on="id",
+            how="left",
         )
-        self._attach_subcatchments_plot(points_vector_obj)
 
-        if cleanup_workspace:
-            if output_dir.resolve() != self.postprocessing_folder.resolve():
-                shutil.rmtree(output_dir, ignore_errors=True)
-            else:
-                # Ad hoc (non-`vct_*`) input: the result already lives in
-                # the main folder, but multi-point delineation may still
-                # have staged per-point dummy vectors under it.
-                shutil.rmtree(output_dir / "point_targets", ignore_errors=True)
+        vct_subcatchments = (
+            self.postprocessing_folder
+            / f"{Path(vector_obj.file_path).stem}_subcatchments.shp"
+        )
+        self._unlink_vector_dataset(vct_subcatchments)
+        gdf_subcatchments.to_file(vct_subcatchments, spatial_index="YES")
+        vector_obj.vct_subcatchments = self.vector_factory(
+            vct_subcatchments, "Polygon", flag_clip=False
+        )
+        if target_input == "vct_buffers":
+            self._attach_buffer_subcatchments_plot(vector_obj)
+        else:
+            self._attach_subcatchments_plot(vector_obj)
 
-        return points_vector_obj.vct_subcatchments.file_path
+        return vct_subcatchments
+
+    def _subcatchment_sediment_balance(self, masks, individually):
+        """Compute the sediment balance per subcatchment.
+
+        See :meth:`identify_subcatchments` for the columns.
+
+        Parameters
+        ----------
+        masks: dict
+            Boolean array per subcatchment id, see
+            :meth:`_delineate_target_ids`.
+        individually: bool
+            If True, subcatchments can be nested, so the balance is computed
+            per subcatchment. If False, subcatchments do not overlap, so the
+            balance is computed for all subcatchments at once.
+
+        Returns
+        -------
+        df_balance: pandas.DataFrame
+            One row per subcatchment.
+        """
+        shape = next(iter(masks.values())).shape
+        if individually:
+            groups = [{i: mask} for i, mask in masks.items()]
+        else:
+            groups = [masks]
+        lst_df = []
+        for group in groups:
+            arr_ids = np.zeros(shape, dtype=np.int64)
+            for i, mask in group.items():
+                arr_ids[mask] = i
+            lst_df.append(self._sediment_balance(arr_ids, arr_ids > 0))
+        df_balance = pd.concat(lst_df, ignore_index=True)
+        df_balance["sdout_ha"] = (df_balance["sedi_out"] / 1000) / (
+            df_balance["area"] / 10000
+        )
+        return df_balance[
+            [
+                "id",
+                "area",
+                "npixels",
+                "sedi_in",
+                "sedi_out",
+                "sdout_ha",
+                "sedi_exp",
+                "sewer_in",
+                "erosion",
+                "deposition",
+                "gross_eros",
+                "gross_depo",
+            ]
+        ]
 
     def _select_priority_subcatchment_raster(self, source):
         """Return raster array used to identify priority subcatchments.
@@ -3223,18 +2827,6 @@ class PostProcess(Factory):
             threshold_percentage,
         )
 
-    def _priority_value_column(self, gdf):
-        """Return the column holding the raster value used to rank priorities.
-
-        ``source_value`` is truncated to ``source_val`` the moment it
-        round-trips through an ESRI Shapefile (10-character field name
-        limit); both are checked so this resolves correctly regardless of
-        whether ``gdf`` has been through such a round-trip yet.
-        """
-        return next(
-            (c for c in ("source_value", "source_val") if c in gdf.columns), None
-        )
-
     def identify_priority_areas(
         self,
         source="sedi_out",
@@ -3321,10 +2913,6 @@ class PostProcess(Factory):
         in a ``source_val`` column, and are sorted from highest to lowest
         ``source_val``.
         """
-        tempfolder = self._workflow_subdir("priority")
-        if not tempfolder.exists():
-            os.makedirs(tempfolder)
-
         (
             source_key,
             approach_key,
@@ -3332,7 +2920,6 @@ class PostProcess(Factory):
             max_subcatchments,
             threshold_percentage,
         ) = self._resolve_priority_area_params(source, approach, nmax, threshold)
-        priority_profile = dict(self.rp.gdal_profile)
 
         include_sewer_in_source = source_key in [
             "sedi_export+sewer_in",
@@ -3344,71 +2931,156 @@ class PostProcess(Factory):
             else self.routing_non_river.file_path
         )
 
+        tempfolder = self._workflow_subdir("priority")
+        valid = _priority_valid_mask(arr_priority, self.rp.nodata)
+        selection = {
+            "arr": arr_priority.copy(),
+            "total": arr_priority[valid].sum(),
+            "cumulative": 0.0,
+            "rounds": 0,
+            "exhausted": False,
+            "points": [],
+        }
+
         # Approach "percentage" is only ever used with sources that are
         # guaranteed nesting-free (see docstring), so it skips the nesting
         # check and the retry-until-nmax loop entirely.
-        self._clear_priority_subcatchment_workspace(tempfolder)
-
-        value_column = None
-        requested_rounds = max_subcatchments
+        nrounds = max_subcatchments
         while True:
-            gdf_subcatchmpriority, gdf_poi, _, vct_priority_points = (
-                _identify_individual_priority_subcatchments(
-                    arr_priority.copy(),
-                    priority_profile,
-                    self.rp.rasterio_profile,
-                    priority_routing_table,
-                    nmax=requested_rounds if approach_key == "n" else None,
-                    threshold_percentage=threshold_percentage,
-                    resmap=tempfolder,
-                    epsg=self.epsg,
-                )
+            self._select_priority_points(
+                selection, priority_routing_table, nrounds, threshold_percentage
             )
-            raw_count = len(gdf_poi)
-
-            self.vct_priority_points = vct_priority_points
-            self._ensure_unique_priority_target_ids()
+            self._write_priority_points(
+                selection, tempfolder, cumperc=approach_key == "percentage"
+            )
+            # the subcatchments are already delineated (and cached) while
+            # selecting the points
             self.identify_subcatchments(
                 "vct_priority_points",
-                target_type="points",
+                individually=True,
                 id_column="id",
                 routing_table=priority_routing_table,
-                cleanup_workspace=False,
             )
 
             if approach_key != "n":
                 break
 
-            value_column = value_column or self._priority_value_column(
-                self.vct_priority_points.geodata
-            )
-            if value_column is not None:
-                self._drop_nested_priority_duplicates(value_column)
-
+            self._drop_nested_priority_duplicates("source_val")
             survivor_count = len(self.vct_priority_points.geodata)
-            if survivor_count >= max_subcatchments or raw_count < requested_rounds:
+            if survivor_count >= max_subcatchments or selection["exhausted"]:
                 # Either we have enough, or the search already exhausted all
                 # valid source cells and asking for more won't help.
                 break
-            requested_rounds += max_subcatchments - survivor_count
+            # the selection rounds are deterministic, so continue the
+            # selection with extra rounds instead of starting over
+            nrounds = selection["rounds"] + max_subcatchments - survivor_count
 
-        if approach_key == "n" and value_column is not None:
+        if approach_key == "n":
             # A round can still overshoot with several non-nested ties (e.g.
             # parallel tributaries); keep only the top `nmax`.
-            self._trim_priority_points_to_nmax(value_column, max_subcatchments)
-
-        if approach_key == "percentage":
-            # The search loop above already tracks cumulative selected load
-            # per priority in an overlap-safe way -- reuse it directly as
-            # `cumperc` instead of recomputing it from geometry.
-            self._map_priority_cumperc(gdf_subcatchmpriority)
+            self._trim_priority_points_to_nmax("source_val", max_subcatchments)
 
         self._finalize_priority_outputs()
 
-        # `tempfolder` only ever holds intermediate delineation helper
-        # files: everything meaningful has just been copied out to the
-        # main postprocessing folder by `_finalize_priority_outputs`.
+        # `tempfolder` only ever holds intermediate files: everything
+        # meaningful has just been copied out to the main postprocessing
+        # folder by `_finalize_priority_outputs`.
         shutil.rmtree(tempfolder, ignore_errors=True)
+
+    def _select_priority_points(
+        self, selection, routing_table, nrounds=None, threshold_percentage=None
+    ):
+        """Select priority points in rounds until a stopping criterion is reached.
+
+        Every round, the pixels with the highest remaining source value become
+        priority points (one point per pixel if several pixels tie), the
+        subcatchment of every point is delineated (see
+        :meth:`_delineate_target_ids`) and the source values within these
+        subcatchments are set to nodata, so they cannot be picked again. The
+        selection is updated in place, so it can be continued with a higher
+        ``nrounds``.
+
+        Parameters
+        ----------
+        selection: dict
+            Selection state, see :meth:`identify_priority_areas`.
+        routing_table: pathlib.Path
+            Routing table to delineate the subcatchments with.
+        nrounds: int, optional
+            Stop once ``nrounds`` rounds are done in total.
+        threshold_percentage: float, optional
+            Stop once the cumulative selected source load exceeds this
+            percentage of the total source load.
+        """
+        nodata = self.rp.nodata
+        arr = selection["arr"]
+        minx, miny, _, _ = self.rp.gdal_profile["minmax"]
+        res = self.rp.resolution
+        nrows = arr.shape[0]
+        while True:
+            if nrounds is not None and selection["rounds"] >= nrounds:
+                return
+            if threshold_percentage is not None and selection["points"]:
+                if selection["points"][-1]["cumperc"] >= threshold_percentage:
+                    return
+            valid = _priority_valid_mask(arr, nodata)
+            if not np.any(valid):
+                selection["exhausted"] = True
+                return
+
+            source_value = arr[valid].max()
+            rows, cols = np.where(valid & (arr == source_value))
+            first_id = len(selection["points"]) + 1
+            arr_target_ids = np.zeros(arr.shape, dtype=np.int64)
+            arr_target_ids[rows, cols] = np.arange(first_id, first_id + rows.size)
+            _, masks = self._delineate_target_ids(
+                arr_target_ids, routing_table, individually=True
+            )
+
+            # selected load of the round, overlap-safe on the raster cells
+            mask_round = np.logical_or.reduce(list(masks.values()))
+            selection["cumulative"] += arr[mask_round & valid].sum()
+            total = selection["total"]
+            cumperc = 100 * selection["cumulative"] / total if total != 0 else np.nan
+            arr[mask_round] = nodata
+
+            for i, (row, col) in enumerate(zip(rows, cols)):
+                selection["points"].append(
+                    {
+                        "id": first_id + i,
+                        "source_val": source_value,
+                        "row": int(row) + 1,
+                        "col": int(col) + 1,
+                        "cumperc": cumperc,
+                        "geometry": shapely.geometry.Point(
+                            minx + (col + 0.5) * res, miny + (nrows - row - 0.5) * res
+                        ),
+                    }
+                )
+            selection["rounds"] += 1
+
+    def _write_priority_points(self, selection, folder, cumperc=False):
+        """Write the selected priority points and set them as ``vct_priority_points``.
+
+        Parameters
+        ----------
+        selection: dict
+            Selection state, see :meth:`_select_priority_points`.
+        folder: pathlib.Path
+            Folder to write the points to.
+        cumperc: bool, default False
+            Keep the cumulative selected source load (%) as ``cumperc``.
+        """
+        gdf_points = gpd.GeoDataFrame(
+            selection["points"], geometry="geometry", crs=self.epsg
+        )
+        if not cumperc:
+            gdf_points = gdf_points.drop(columns="cumperc")
+
+        vct_points = folder / "priority_points.shp"
+        self._unlink_vector_dataset(vct_points)
+        gdf_points.to_file(vct_points, spatial_index="YES")
+        self.vct_priority_points = vct_points
 
     def _drop_nested_priority_duplicates(self, value_column):
         """Drop priorities whose subcatchment is nested inside another's.
@@ -3564,127 +3236,42 @@ class PostProcess(Factory):
     def _finalize_priority_outputs(self):
         """Sort priority points/subcatchments by selection value and persist.
 
-        Every priority point already carries the raster value that made it
-        a priority (see ``_create_poi_records``), as ``source_val`` --
-        ESRI Shapefile field names are truncated to 10 characters, so the
-        original ``source_value`` name assigned there is already shortened
-        by the time it comes back from disk (see
-        ``_ensure_unique_priority_target_ids``, which checks for both
-        names). That value is copied onto each priority's matching
-        subcatchment (joined on the shared ``id`` column) so both outputs
-        expose the same ranking value. Both are then sorted from highest to
-        lowest and written to their final, canonical shapefile names,
-        replacing the intermediate working files.
+        Every priority point carries the raster value that made it a priority
+        as ``source_val`` (and for approach "percentage" the cumulative
+        selected source load as ``cumperc``). These columns are copied onto
+        each priority's matching subcatchment (joined on the shared ``id``
+        column), so both outputs expose the same values. Both are then sorted
+        from highest to lowest ``source_val`` and written to their final,
+        canonical shapefile names, replacing the intermediate working files.
         """
         points_obj = self.vct_priority_points
-        subcatchments_obj = getattr(points_obj, "vct_subcatchments", None)
-
-        value_column = self._priority_value_column(points_obj.geodata)
-        if value_column is None:
-            msg = "Priority points are missing the raster selection value column."
-            raise ValueError(msg)
+        subcatchments_obj = points_obj.vct_subcatchments
 
         gdf_points = points_obj.geodata.sort_values(
-            value_column, ascending=False
+            "source_val", ascending=False
         ).reset_index(drop=True)
         old_points_path = Path(points_obj.file_path)
 
-        if subcatchments_obj is not None:
-            value_by_id = gdf_points.set_index("id")[value_column]
-            gdf_sub = subcatchments_obj.geodata.copy()
-            gdf_sub[value_column] = gdf_sub["id"].map(value_by_id)
-            gdf_sub = gdf_sub.sort_values(value_column, ascending=False).reset_index(
-                drop=True
-            )
-            old_subcatchments_path = Path(subcatchments_obj.file_path)
+        gdf_sub = subcatchments_obj.geodata.copy()
+        for column in ["source_val", "cumperc"]:
+            if column in gdf_points.columns:
+                gdf_sub[column] = gdf_sub["id"].map(gdf_points.set_index("id")[column])
+        gdf_sub = gdf_sub.sort_values("source_val", ascending=False).reset_index(
+            drop=True
+        )
+        old_subcatchments_path = Path(subcatchments_obj.file_path)
 
         points_path = self.postprocessing_folder / "priority_points.shp"
         self._unlink_vector_dataset(old_points_path)
         gdf_points.to_file(points_path, spatial_index="YES")
         self.vct_priority_points = points_path
 
-        if subcatchments_obj is not None:
-            subcatchments_path = (
-                self.postprocessing_folder / "priority_points_subcatchments.shp"
-            )
-            self._unlink_vector_dataset(old_subcatchments_path)
-            gdf_sub.to_file(subcatchments_path, spatial_index="YES")
-            self.vct_priority_subcatchments = subcatchments_path
-
-    def _map_priority_cumperc(self, gdf_subcatchmpriority):
-        """Attach each priority's cumulative contribution as a ``cumperc`` column.
-
-        The cumulative contribution is already computed, overlap-safe, by
-        the search loop itself (see :func:`_write_priority_load_attributes`,
-        based on the raster cells actually claimed per subcatchment) -- no
-        separate geometry-based recomputation is needed; it is simply
-        joined onto the points and subcatchments layers by id.
-
-        Parameters
-        ----------
-        gdf_subcatchmpriority: geopandas.GeoDataFrame
-            Raw subcatchments as returned by
-            :func:`_identify_individual_priority_subcatchments`.
-        """
-        if gdf_subcatchmpriority is None or gdf_subcatchmpriority.empty:
-            return
-
-        tmp_id_col = self._infer_subcatchment_label_column(
-            gdf_subcatchmpriority, preferred="VALUE"
+        subcatchments_path = (
+            self.postprocessing_folder / "priority_points_subcatchments.shp"
         )
-        if tmp_id_col is None or "src_cperc" not in gdf_subcatchmpriority.columns:
-            return
-
-        tmp = gdf_subcatchmpriority[[tmp_id_col, "src_cperc"]].apply(
-            pd.to_numeric, errors="coerce"
-        )
-        tmp = tmp.dropna()
-        if tmp.empty:
-            return
-        contrib_by_id = tmp.groupby(tmp_id_col)["src_cperc"].max()
-
-        points_obj = self.vct_priority_points
-        subcatchments_obj = getattr(points_obj, "vct_subcatchments", None)
-        if subcatchments_obj is None:
-            return
-
-        gdf_points = points_obj.geodata.copy()
-        gdf_sub = subcatchments_obj.geodata.copy()
-        point_id_column = self._infer_point_id_column(gdf_points)
-        sub_id_column = self._infer_subcatchment_label_column(gdf_sub, preferred="id")
-        if sub_id_column is None:
-            return
-
-        gdf_points["cumperc"] = pd.to_numeric(
-            gdf_points[point_id_column], errors="coerce"
-        ).map(contrib_by_id)
-        gdf_sub["cumperc"] = pd.to_numeric(gdf_sub[sub_id_column], errors="coerce").map(
-            contrib_by_id
-        )
-
-        points_obj.geodata = gdf_points
-        subcatchments_obj.geodata = gdf_sub
-
-    def _clear_priority_subcatchment_workspace(self, tempfolder):
-        """Remove temporary priority delineation files from previous runs.
-
-        Parameters
-        ----------
-        tempfolder : str or pathlib.Path
-            Temporary folder path to clean.
-        """
-        tempfolder = Path(tempfolder)
-        if not tempfolder.exists():
-            return
-
-        for path in tempfolder.iterdir():
-            if path.is_file() and (
-                path.stem.startswith("subcatchments_")
-                or path.stem.startswith("id_")
-                or path.stem.startswith("priority_subcatchments")
-                or path.stem.startswith("priority_points_of_interest")
-            ):
-                path.unlink()
+        self._unlink_vector_dataset(old_subcatchments_path)
+        gdf_sub.to_file(subcatchments_path, spatial_index="YES")
+        self.vct_priority_subcatchments = subcatchments_path
 
     def convert_output_rsts_to_ton(self):
         """Convert kg-unit modeloutput rasters to ton and expose them on ``self``.
@@ -3985,6 +3572,110 @@ class PostProcess(Factory):
         else:
             setattr(elements, attribute_name, df)
 
+    def _sediment_balance(self, arr_ids, valid):
+        """Compute the sediment balance per element of an element id raster.
+
+        See :meth:`calculate_sediment_balance` for the definition of the
+        sediment balance and its columns.
+
+        Parameters
+        ----------
+        arr_ids: numpy.ndarray
+            Element id per pixel (int64), zero for pixels outside an element.
+        valid: numpy.ndarray
+            Boolean array, True for pixels in an element.
+
+        Returns
+        -------
+        df_balance: pandas.DataFrame
+            One row per element, sorted on ``id``.
+        """
+        nodata = self.rp.nodata
+        arr_sedi_out = _raster_values(self.modeloutput.sedi_out.arr, nodata)
+        arr_sewer_in = _raster_values(self.modeloutput.sewer_in.arr, nodata)
+        arr_sedi_export = _raster_values(self.modeloutput.sedi_export.arr, nodata)
+
+        # sediment carried by every routing arrow (routing is 1-based)
+        df_routing = self.modeloutput.routing
+        rows_source = df_routing["row"].to_numpy() - 1
+        cols_source = df_routing["col"].to_numpy() - 1
+        ids_source = arr_ids[rows_source, cols_source]
+        sedi_out_source = arr_sedi_out[rows_source, cols_source]
+        lst_arrows = []
+        for i in (1, 2):
+            cond = (
+                (df_routing[f"target{i}col"] != -99) & (df_routing[f"part{i}"] > 0)
+            ).to_numpy()
+            ids_target = arr_ids[
+                df_routing.loc[cond, f"target{i}row"].to_numpy() - 1,
+                df_routing.loc[cond, f"target{i}col"].to_numpy() - 1,
+            ]
+            lst_arrows.append(
+                pd.DataFrame(
+                    {
+                        "id_source": ids_source[cond],
+                        "id_target": ids_target,
+                        "sedi": sedi_out_source[cond]
+                        * df_routing.loc[cond, f"part{i}"].to_numpy(),
+                    }
+                )
+            )
+        df_arrows = pd.concat(lst_arrows, ignore_index=True)
+
+        # select arrows crossing an element border
+        df_arrows = df_arrows[df_arrows["id_source"] != df_arrows["id_target"]]
+        sedi_in = df_arrows.groupby("id_target")["sedi"].sum()
+        sedi_out = df_arrows.groupby("id_source")["sedi"].sum()
+
+        df_pixels = pd.DataFrame(
+            {
+                "id": arr_ids[valid],
+                "sewer_in": arr_sewer_in[valid],
+                "sedi_exp": arr_sedi_export[valid],
+                "gross_depo": _raster_values(self.deposition.arr, nodata)[valid],
+                "gross_eros": _raster_values(self.erosion.arr, nodata)[valid],
+            }
+        )
+        df_balance = df_pixels.groupby("id").agg(
+            npixels=("sewer_in", "size"),
+            sewer_in=("sewer_in", "sum"),
+            sedi_exp=("sedi_exp", "sum"),
+            gross_depo=("gross_depo", "sum"),
+            gross_eros=("gross_eros", "sum"),
+        )
+        df_balance["area"] = df_balance["npixels"] * self.rp.resolution**2
+        df_balance["sedi_in"] = sedi_in.reindex(df_balance.index, fill_value=0.0)
+        df_balance["sedi_out"] = sedi_out.reindex(df_balance.index, fill_value=0.0)
+        netto = (
+            df_balance["sedi_in"]
+            - df_balance["sedi_out"]
+            - df_balance["sewer_in"]
+            - df_balance["sedi_exp"]
+        )
+        df_balance["deposition"] = netto.clip(lower=0.0)
+        df_balance["erosion"] = (-netto).clip(lower=0.0)
+        df_balance["eSTE"] = estimate_ste(
+            df_balance["sedi_in"].where(df_balance["sedi_in"] > 0),
+            df_balance["sedi_out"],
+        )
+
+        return df_balance.reset_index()[
+            [
+                "id",
+                "npixels",
+                "area",
+                "sedi_in",
+                "sedi_out",
+                "sewer_in",
+                "sedi_exp",
+                "deposition",
+                "erosion",
+                "gross_depo",
+                "gross_eros",
+                "eSTE",
+            ]
+        ]
+
     def calculate_sediment_balance(self, elements, compute_priority=None):
         """Compute the sediment balance per element.
 
@@ -4071,93 +3762,9 @@ class PostProcess(Factory):
         probably recycled, so multiple parcels can have the same id, and a
         warning is raised.
         """
-        nodata = self.rp.nodata
         arr_ids, valid = self._element_ids(elements)
+        df_balance = self._sediment_balance(arr_ids, valid)
 
-        arr_sedi_out = _raster_values(self.modeloutput.sedi_out.arr, nodata)
-        arr_sewer_in = _raster_values(self.modeloutput.sewer_in.arr, nodata)
-        arr_sedi_export = _raster_values(self.modeloutput.sedi_export.arr, nodata)
-
-        # sediment carried by every routing arrow (routing is 1-based)
-        df_routing = self.modeloutput.routing
-        rows_source = df_routing["row"].to_numpy() - 1
-        cols_source = df_routing["col"].to_numpy() - 1
-        ids_source = arr_ids[rows_source, cols_source]
-        sedi_out_source = arr_sedi_out[rows_source, cols_source]
-        lst_arrows = []
-        for i in (1, 2):
-            cond = (
-                (df_routing[f"target{i}col"] != -99) & (df_routing[f"part{i}"] > 0)
-            ).to_numpy()
-            ids_target = arr_ids[
-                df_routing.loc[cond, f"target{i}row"].to_numpy() - 1,
-                df_routing.loc[cond, f"target{i}col"].to_numpy() - 1,
-            ]
-            lst_arrows.append(
-                pd.DataFrame(
-                    {
-                        "id_source": ids_source[cond],
-                        "id_target": ids_target,
-                        "sedi": sedi_out_source[cond]
-                        * df_routing.loc[cond, f"part{i}"].to_numpy(),
-                    }
-                )
-            )
-        df_arrows = pd.concat(lst_arrows, ignore_index=True)
-
-        # select arrows crossing an element border
-        df_arrows = df_arrows[df_arrows["id_source"] != df_arrows["id_target"]]
-        sedi_in = df_arrows.groupby("id_target")["sedi"].sum()
-        sedi_out = df_arrows.groupby("id_source")["sedi"].sum()
-
-        df_pixels = pd.DataFrame(
-            {
-                "id": arr_ids[valid],
-                "sewer_in": arr_sewer_in[valid],
-                "sedi_exp": arr_sedi_export[valid],
-                "gross_depo": _raster_values(self.deposition.arr, nodata)[valid],
-                "gross_eros": _raster_values(self.erosion.arr, nodata)[valid],
-            }
-        )
-        df_balance = df_pixels.groupby("id").agg(
-            npixels=("sewer_in", "size"),
-            sewer_in=("sewer_in", "sum"),
-            sedi_exp=("sedi_exp", "sum"),
-            gross_depo=("gross_depo", "sum"),
-            gross_eros=("gross_eros", "sum"),
-        )
-        df_balance["area"] = df_balance["npixels"] * self.rp.resolution**2
-        df_balance["sedi_in"] = sedi_in.reindex(df_balance.index, fill_value=0.0)
-        df_balance["sedi_out"] = sedi_out.reindex(df_balance.index, fill_value=0.0)
-        netto = (
-            df_balance["sedi_in"]
-            - df_balance["sedi_out"]
-            - df_balance["sewer_in"]
-            - df_balance["sedi_exp"]
-        )
-        df_balance["deposition"] = netto.clip(lower=0.0)
-        df_balance["erosion"] = (-netto).clip(lower=0.0)
-        df_balance["eSTE"] = estimate_ste(
-            df_balance["sedi_in"].where(df_balance["sedi_in"] > 0),
-            df_balance["sedi_out"],
-        )
-
-        df_balance = df_balance.reset_index()[
-            [
-                "id",
-                "npixels",
-                "area",
-                "sedi_in",
-                "sedi_out",
-                "sewer_in",
-                "sedi_exp",
-                "deposition",
-                "erosion",
-                "gross_depo",
-                "gross_eros",
-                "eSTE",
-            ]
-        ]
         if compute_priority is None:
             df_balance = df_balance.sort_values("id")
         elif compute_priority in df_balance.columns:
@@ -4336,55 +3943,9 @@ class PostProcess(Factory):
     # (directly or indirectly) by postprocess.ipynb. These are reserved for
     # future workflow extensions or advanced use cases.
     #
-    # - add_sediment_to_subcatchments
     # - identify_sinks_in_routing
     # - split_sewerin
     # - intersect_sedi_outparcels_with_subcatchments
-
-    def add_sediment_to_subcatchments(self, vct_subcatchments):
-        """Adds the sediment input of every river segment to the corresponding
-        subcatchment.
-
-        For every subcatchment the attribute sedar is calculated. Sedar is
-        calculated as sedimentinput/area subcatchment
-
-        Parameters
-        ----------
-        vct_subcatchments: str or pathlib.Path
-            File path of vectorfile which holds the subcatchments subject to
-            inspection.
-
-        """
-        logger.info("Coupling results to subcatchments...")
-        vct_subcatchments = Path(vct_subcatchments)
-
-        df_segments = pd.read_csv(
-            self.files["txt_total_sediment_segments"],
-            sep="\t",
-            skiprows=2,
-            names=["NR", "sediment"],
-        )
-        df_segments["sediment"] = np.round(
-            df_segments["sediment"] / 1000, 3
-        )  # kg to tonnes
-
-        try:
-            gdf_subcatchments = gpd.read_file(vct_subcatchments)
-        except Exception:
-            msg = f"could not open {vct_subcatchments}"
-            logger.error(msg)
-        else:
-            gdf_subcatchments["NR"] = gdf_subcatchments["VALUE"]
-            gdf_subcatchments = gdf_subcatchments.merge(
-                df_segments, on="NR", how="left"
-            )
-            gdf_subcatchments["area"] = gdf_subcatchments.area
-            gdf_subcatchments["sedar"] = (
-                gdf_subcatchments["sediment"] / gdf_subcatchments["area"]
-            )
-            gdf_subcatchments["sedar_ha"] = gdf_subcatchments["sedar"] * 10000.0
-            gdf_subcatchments.drop(columns=["VALUE"], inplace=True)
-            gdf_subcatchments.to_file(vct_subcatchments, spatial_index="YES")
 
     def identify_sinks_in_routing(self, catchment_name, scenario_label):
         """Identify sinks based on whether more than one routing vector goes to a pixel.
@@ -4606,232 +4167,6 @@ def _replace_infinite_values(gdf, column):
     return gdf
 
 
-def _unlink_vector_dataset_local(vector_path):
-    """Remove an existing vector dataset before re-writing it.
-
-    Parameters
-    ----------
-    vector_path : str or pathlib.Path
-        Path to the vector file (shapefile or other format).
-    """
-    vector_path = Path(vector_path)
-    if vector_path.suffix.lower() == ".shp":
-        for suffix in [".shp", ".shx", ".dbf", ".prj", ".cpg", ".qix"]:
-            part = vector_path.with_suffix(suffix)
-            if part.exists():
-                part.unlink()
-    elif vector_path.exists():
-        vector_path.unlink()
-
-
-def _identify_individual_priority_subcatchments(
-    arr_sedi_out,
-    rst_profile,
-    rstparams,
-    txt_routing_non_river,
-    nmax=None,
-    threshold_percentage=None,
-    resmap=Path.cwd(),
-    epsg="",
-):
-    """
-    Identify the individual priority subcatchments and add them to rasters
-    and vector outputs.
-
-    Parameters
-    ----------
-    arr_sedi_out: numpy.ndarray
-        numpy array format of sedout raster
-    rst_profile: rasterio profile
-        rasterio profile of the sedout raster
-    rstparams: dict
-        dictionary with raster parameters (e.g. nodata value)
-    txt_routing_non_river: str or pathlib.Path
-        File path of the WaTEM/SEDEM routing table without river routing.
-    nmax: int, optional
-        Maximum number of subcatchments to select. Required when
-        ``threshold_percentage`` is None.
-    threshold_percentage: float, optional
-        Stop once cumulative selected source load exceeds this percentage of
-        total valid source load. Must be in (0, 100].
-    resmap: str or pathlib.Path, default Path.cwd()
-        Folder path to write results to.
-    epsg: int or str, default ""
-        EPSG code or ``"EPSG:XXXXX"`` format.
-
-    Returns
-    -------
-    subcatchmentpriority: geopandas.GeoDataFrame
-        Subcatchment shapes with number of subcatchment.
-    gdf_poi: geopandas.GeoDataFrame
-        Priority points-of-interest (POI) used as subcatchment seeds.
-    vct_priority_subcatchments: pathlib.Path
-        File path of the exported priority subcatchments shapefile.
-    vct_priority_points: pathlib.Path
-        File path of the exported POI shapefile.
-    """
-    nodata = rst_profile["nodata"]
-    total_source_load = arr_sedi_out[
-        _validate_priority_selection_inputs(
-            arr_sedi_out,
-            nodata,
-            nmax,
-            threshold_percentage,
-        )
-    ].sum()
-    cumulative_source_load = 0.0
-    poi_records = []
-    individual_subcatchment_paths = []
-
-    priority_id = 1
-    while True:
-        rst_id, max_sedi_out, max_rows, max_cols = (
-            create_id_raster_for_highest_value_arr(
-                arr_sedi_out,
-                1,
-                rstparams,
-                resmap=resmap,
-            )
-        )
-
-        poi_records.extend(
-            _create_poi_records(
-                max_rows,
-                max_cols,
-                rst_profile,
-                max_sedi_out,
-                priority_id,
-            )
-        )
-
-        rst_subcatch, vct_subcatch = _resolve_or_create_priority_subcatchment(
-            rst_id,
-            txt_routing_non_river,
-            resmap,
-            rst_profile,
-            tag=priority_id,
-            max_sedi_out=max_sedi_out,
-        )
-        individual_subcatchment_paths.append(Path(vct_subcatch))
-
-        arr_subcatch, _ = load_raster(rst_subcatch)
-        selected_source_load, subcatch_mask = _selected_source_load(
-            arr_sedi_out,
-            arr_subcatch,
-            nodata,
-        )
-        cumulative_source_load += selected_source_load
-
-        _write_priority_load_attributes(
-            vct_subcatch,
-            selected_source_load,
-            total_source_load,
-            cumulative_source_load,
-        )
-
-        if _stop_priority_selection(
-            priority_id,
-            nmax,
-            threshold_percentage,
-            cumulative_source_load,
-            total_source_load,
-        ):
-            break
-
-        arr_sedi_out[subcatch_mask] = nodata
-        if not np.any(_priority_valid_mask(arr_sedi_out, nodata)):
-            break
-
-        priority_id += 1
-
-    gdf_subcatchmpriority, dst = _merge_priority_subcatchments(resmap, epsg)
-
-    gdf_poi = gpd.GeoDataFrame(poi_records, geometry="geometry", crs=epsg)
-    vct_priority_points = resmap / "priority_points_of_interest.shp"
-    gdf_poi.to_file(vct_priority_points, spatial_index="YES")
-
-    _cleanup_priority_subcatchment_shapefiles(
-        resmap,
-        dst,
-        individual_subcatchment_paths,
-    )
-
-    return gdf_subcatchmpriority, gdf_poi, dst, vct_priority_points
-
-
-def _identify_subcatchments_to_target_ids(
-    rst_target_ids,
-    txt_routing_nonriver,
-    resmap,
-    profile,
-    tag="subcatchments_to_targets",
-):
-    """Identify subcatchments draining to positive target ids.
-
-    Parameters
-    ----------
-    rst_target_ids: str or pathlib.Path
-        File path of a raster holding positive target id values
-        (e.g. buffers, sinks). Non-target cells must be nodata or <= 0.
-    txt_routing_nonriver: str or pathlib.Path
-        File path of the WaTEM/SEDEM routing table without river routing included
-    resmap: str or pathlib.Path
-        Folder path of results folder
-    profile: rasterio.profiles
-        See :func:`rasterio.open`.
-    tag: str, default "subcatchments_to_targets"
-        Tag used by :func:`define_subcatchments_saga` for output naming.
-
-    Returns
-    -------
-    tuple
-        ``(rst_subcatchments, vct_subcatchments)`` as returned by
-        :func:`define_subcatchments_saga`.
-    """
-    rst_target_ids = Path(rst_target_ids)
-    arr_target_ids, _ = load_raster(rst_target_ids)
-
-    # Accept both legacy dict-like profiles and RasterProperties instances.
-    if isinstance(profile, dict):
-        gdal_profile = profile
-    elif hasattr(profile, "gdal_profile"):
-        gdal_profile = profile.gdal_profile
-    else:
-        msg = "'profile' must be a dict or provide a 'gdal_profile' attribute."
-        raise TypeError(msg)
-
-    nodata = gdal_profile["nodata"]
-
-    cond_valid = arr_target_ids > 0
-    if pd.isna(nodata):
-        cond_valid = cond_valid & (~np.isnan(arr_target_ids))
-    else:
-        cond_valid = cond_valid & (arr_target_ids != nodata)
-
-    target_ids = np.unique(arr_target_ids[cond_valid])
-    if target_ids.size == 0:
-        msg = f"No positive target ids found in raster '{rst_target_ids}'."
-        raise ValueError(msg)
-
-    mask = np.isin(arr_target_ids, target_ids)
-    arr_targets = np.where(mask, arr_target_ids, nodata).astype(np.float32)
-
-    rst_targets = resmap / (str(rst_target_ids.stem) + "_targets.rst")
-    rp_temp = RasterProperties.from_gdal(gdal_profile)
-
-    write_arr_as_rst(
-        arr_targets, rst_targets, arr_targets.dtype, rp_temp.rasterio_profile
-    )
-
-    return define_subcatchments_saga(
-        rst_targets,
-        txt_routing_nonriver,
-        resmap,
-        gdal_profile,
-        tag=tag,
-    )
-
-
 def _convert_rst_sinks_to_vct(rst_in, vct_out, kind, epsg="EPSG:31370"):
     """Convert a sinks raster to a vector file.
 
@@ -4943,28 +4278,6 @@ def couple_sedi_out_routing(vct_routing, rst_sedi_out, epsg, cols_out=None):
     return gdf_routing
 
 
-# ============================================================================
-# TODO: MODULE-LEVEL FUNCTIONS NOT YET USED BY postprocess.ipynb
-# ============================================================================
-# The following module-level functions are implemented but not called
-# (directly or indirectly) by postprocess.ipynb. These are reserved for
-# future workflow extensions or advanced use cases.
-#
-# - _priority_valid_mask
-# - _validate_priority_selection_inputs
-# - _create_poi_records
-# - _resolve_or_create_priority_subcatchment
-# - _selected_source_load
-# - _write_priority_load_attributes
-# - _stop_priority_selection
-# - _merge_priority_subcatchments
-# - _cleanup_priority_subcatchment_shapefiles
-# - create_id_raster_for_highest_value_arr
-# - split_endpoints_in_raster
-# - get_stats_ktc
-# - get_stats_cfactor
-
-
 def _priority_valid_mask(arr_sedi_out, nodata):
     """Return mask of valid source cells for priority selection.
 
@@ -4983,341 +4296,16 @@ def _priority_valid_mask(arr_sedi_out, nodata):
     return ~np.isnan(arr_sedi_out) if pd.isna(nodata) else arr_sedi_out != nodata
 
 
-def _validate_priority_selection_inputs(
-    arr_sedi_out,
-    nodata,
-    nmax,
-    threshold_percentage,
-):
-    """Validate selection arguments and return valid mask.
-
-    Parameters
-    ----------
-    arr_sedi_out : numpy.ndarray
-        Sediment output array.
-    nodata : float
-        Nodata value for the array.
-    nmax : int, optional
-        Maximum number of subcatchments to select.
-    threshold_percentage : float, optional
-        Cumulative percentage threshold (0, 100].
-
-    Returns
-    -------
-    numpy.ndarray
-        Boolean mask of valid cells.
-
-    Raises
-    ------
-    ValueError
-        If arguments are invalid or no valid cells are found.
-    """
-    if nmax is None and threshold_percentage is None:
-        msg = "Either 'nmax' or 'threshold_percentage' must be provided."
-        raise ValueError(msg)
-
-    if threshold_percentage is not None and (
-        threshold_percentage <= 0 or threshold_percentage > 100
-    ):
-        msg = "'threshold_percentage' must be in (0, 100]."
-        raise ValueError(msg)
-
-    valid_mask = _priority_valid_mask(arr_sedi_out, nodata)
-    if not np.any(valid_mask):
-        msg = "No valid source values available to identify priority subcatchments."
-        raise ValueError(msg)
-
-    return valid_mask
-
-
-def _create_poi_records(max_rows, max_cols, rst_profile, max_sedi_out, priority_id):
-    """Create POI records for all max-source pixels.
-
-    Parameters
-    ----------
-    max_rows : numpy.ndarray
-        Row indices of max-value pixels.
-    max_cols : numpy.ndarray
-        Column indices of max-value pixels.
-    rst_profile : dict
-        Raster profile with spatial reference information.
-    max_sedi_out : float
-        Maximum sediment output value.
-    priority_id : int
-        Priority id to assign to the records.
-
-    Returns
-    -------
-    list of dict
-        POI records with geometry and attributes.
-    """
-    minx, miny, _, _ = rst_profile["minmax"]
-    res = rst_profile["res"]
-    nrows = rst_profile["nrows"]
-
-    records = []
-    for row, col in zip(max_rows, max_cols):
-        x_coord = minx + (col + 0.5) * res
-        y_coord = miny + (nrows - row - 0.5) * res
-        records.append(
-            {
-                "priority_id": priority_id,
-                "source_value": max_sedi_out,
-                "row": int(row) + 1,
-                "col": int(col) + 1,
-                "geometry": shapely.geometry.Point(float(x_coord), float(y_coord)),
-            }
-        )
-    return records
-
-
-def _resolve_or_create_priority_subcatchment(
-    rst_id,
-    txt_routing_non_river,
-    resmap,
-    rst_profile,
-    tag,
-    max_sedi_out,
-):
-    """Return raster/vector paths for a priority subcatchment and annotate sedi_out.
-
-    Parameters
-    ----------
-    rst_id : str or pathlib.Path
-        Raster file path with the target id.
-    txt_routing_non_river : str or pathlib.Path
-        Routing table file path (without river routing).
-    resmap : str or pathlib.Path
-        Results folder path.
-    rst_profile : dict
-        Raster profile.
-    tag : int or str
-        Tag for output file naming.
-    max_sedi_out : float
-        Maximum sediment output value to annotate.
-
-    Returns
-    -------
-    tuple
-        ``(rst_subcatch, vct_subcatch)`` file paths.
-    """
-    template_name = resmap / f"subcatchments_{tag}.shp"
-    if template_name.exists():
-        return template_name.with_suffix(".sdat"), template_name
-
-    rst_subcatch, vct_subcatch = _identify_subcatchments_to_target_ids(
-        rst_id,
-        txt_routing_non_river,
-        resmap,
-        rst_profile,
-        tag=tag,
-    )
-    gdf = gpd.read_file(vct_subcatch)
-    gdf["sedi_out"] = max_sedi_out
-    gdf.to_file(vct_subcatch, spatial_index="YES")
-    return rst_subcatch, vct_subcatch
-
-
-def _selected_source_load(arr_sedi_out, arr_subcatch, nodata):
-    """Compute selected source load and mask for a subcatchment raster.
-
-    Parameters
-    ----------
-    arr_sedi_out : numpy.ndarray
-        Sediment output array.
-    arr_subcatch : numpy.ndarray
-        Subcatchment id array.
-    nodata : float
-        Nodata value.
-
-    Returns
-    -------
-    tuple
-        ``(selected_source_load, subcatch_mask)`` where
-        ``selected_source_load`` is a float and ``subcatch_mask`` is a
-        boolean array.
-    """
-    subcatch_mask = arr_subcatch != -99999.0
-    valid_mask = _priority_valid_mask(arr_sedi_out, nodata)
-    valid_subcatch = subcatch_mask & valid_mask
-    return arr_sedi_out[valid_subcatch].sum(), subcatch_mask
-
-
-def _write_priority_load_attributes(
-    vct_subcatch,
-    selected_source_load,
-    total_source_load,
-    cumulative_source_load,
-):
-    """Write source-load columns to a priority subcatchment vector.
-
-    Column names are kept within the 10-character ESRI Shapefile/DBF field
-    name limit (``src_load``, ``src_perc``, ``src_cperc``) so they survive
-    the ``.to_file``/``.read_file`` round-trip unchanged. Longer names such
-    as ``source_load_perc``/``source_load_cumperc`` would be silently
-    truncated and disambiguated by fiona/pyogrio (e.g. into
-    ``source_l_1``/``source_l_2``), breaking any later lookup by name (see
-    :func:`PostProcess._map_priority_cumperc`).
-
-    Parameters
-    ----------
-    vct_subcatch : str or pathlib.Path
-        Vector file path.
-    selected_source_load : float
-        Sediment load for this subcatchment.
-    total_source_load : float
-        Total sediment load across all valid source cells.
-    cumulative_source_load : float
-        Cumulative sediment load up to and including this subcatchment.
-    """
-    gdf = gpd.read_file(vct_subcatch)
-    gdf["src_load"] = selected_source_load
-    if total_source_load != 0:
-        gdf["src_perc"] = 100 * selected_source_load / total_source_load
-        gdf["src_cperc"] = 100 * cumulative_source_load / total_source_load
-    else:
-        gdf["src_perc"] = np.nan
-        gdf["src_cperc"] = np.nan
-    gdf.to_file(vct_subcatch, spatial_index="YES")
-
-
-def _stop_priority_selection(
-    index,
-    nmax,
-    threshold_percentage,
-    cumulative_source_load,
-    total_source_load,
-):
-    """Return True if one of the priority stopping criteria is reached.
-
-    Parameters
-    ----------
-    index : int
-        Current priority index/count.
-    nmax : int, optional
-        Maximum number of subcatchments.
-    threshold_percentage : float, optional
-        Cumulative percentage threshold (0, 100].
-    cumulative_source_load : float
-        Cumulative sediment load up to this point.
-    total_source_load : float
-        Total sediment load.
-
-    Returns
-    -------
-    bool
-        ``True`` if a stopping criterion is met.
-    """
-    return (nmax is not None and index >= nmax) or (
-        threshold_percentage is not None
-        and total_source_load != 0
-        and (100 * cumulative_source_load / total_source_load) >= threshold_percentage
-    )
-
-
-def _merge_priority_subcatchments(resmap, epsg):
-    """Merge all ``subcatchments_*.shp`` files into ``priority_subcatchments.shp``.
-
-    Parameters
-    ----------
-    resmap : str or pathlib.Path
-        Folder path containing individual subcatchment shapefiles.
-    epsg : int or str
-        EPSG code or ``"EPSG:XXXXX"`` format.
-
-    Returns
-    -------
-    tuple
-        ``(gdf_subcatchmpriority, dst)`` where ``dst`` is the path to the
-        merged output.
-    """
-    lst_gdf = [
-        gpd.read_file(vector_path)
-        for vector_path in resmap.iterdir()
-        if vector_path.suffix == ".shp"
-        and vector_path.stem.startswith("subcatchments_")
-    ]
-
-    gdf_subcatchmpriority = pd.concat(lst_gdf)
-    gdf_subcatchmpriority.crs = epsg
-    dst = resmap / "priority_subcatchments.shp"
-    gdf_subcatchmpriority.to_file(dst, spatial_index="YES")
-    return gdf_subcatchmpriority, dst
-
-
-def _cleanup_priority_subcatchment_shapefiles(resmap, dst, individual_paths):
-    """Remove intermediate ``subcatchments_*`` vectors while preserving
-    aggregate output.
-
-    Parameters
-    ----------
-    resmap : str or pathlib.Path
-        Folder path containing subcatchment shapefiles.
-    dst : str or pathlib.Path
-        Aggregated output shapefile path to preserve.
-    individual_paths : list of str or pathlib.Path
-        Individual subcatchment file paths to remove.
-    """
-    for vct_subcatch in {Path(path) for path in individual_paths}:
-        if vct_subcatch != dst:
-            _unlink_vector_dataset_local(vct_subcatch)
-
-    for shp in Path(resmap).glob("subcatchments_*.shp"):
-        if shp.resolve() != dst.resolve():
-            _unlink_vector_dataset_local(shp)
-
-
-def create_id_raster_for_highest_value_arr(arr, id_, profile, resmap):
-    """Create a raster with an id value assigned to the highest value in the raster"
-
-    Parameters
-    ----------
-    arr: str or pathlib.Path | str
-        with floats
-    id_: int
-        Sequential number of the subcatchment
-    profile: rasterio profile
-        Rasterio profile of the sedout raster
-    resmap: str or pathlib.Path | str, optional
-        Folder path to write results to
-
-    Returns
-    -------
-    rst_id: str
-        File path of the raster with id for highest value in raster.
-    val: float
-        Maximum value in raster.
-    rows: numpy.ndarray
-        Row indices of pixels equal to the maximum value.
-    cols: numpy.ndarray
-        Column indices of pixels equal to the maximum value.
-    """
-    resmap = Path(resmap)
-    if not resmap.exists():
-        (resmap).mkdir(parents=True, exist_ok=True)
-
-    arr_id = arr.copy()
-    nodata = profile["nodata"]
-    if pd.isna(nodata):
-        valid_mask = ~np.isnan(arr)
-    else:
-        valid_mask = arr != nodata
-
-    if not np.any(valid_mask):
-        msg = "No valid cells available to create a priority id raster."
-        raise ValueError(msg)
-
-    max_val = np.max(arr[valid_mask])
-    cond = valid_mask & (arr == max_val)
-    arr_id[cond] = id_
-    arr_id[~cond] = profile["nodata"]
-    rows, cols = np.where(cond)
-
-    # write to disk
-    rst_id = resmap / f"id_{id_}.rst"
-    write_arr_as_rst(arr_id, rst_id, np.int32, profile)
-
-    return rst_id, max_val, rows, cols
+# ============================================================================
+# TODO: MODULE-LEVEL FUNCTIONS NOT YET USED BY postprocess.ipynb
+# ============================================================================
+# The following module-level functions are implemented but not called
+# (directly or indirectly) by postprocess.ipynb. These are reserved for
+# future workflow extensions or advanced use cases.
+#
+# - split_endpoints_in_raster
+# - get_stats_ktc
+# - get_stats_cfactor
 
 
 def split_endpoints_in_raster(

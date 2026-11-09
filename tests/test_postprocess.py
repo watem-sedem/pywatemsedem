@@ -249,6 +249,50 @@ def _assert_sediment_balance_closes(df):
     assert ((df["deposition"] == 0) | (df["erosion"] == 0)).all()
 
 
+SUBCATCHMENT_BALANCE_COLUMNS = [
+    "area",
+    "npixels",
+    "sedi_in",
+    "sedi_out",
+    "sdout_ha",
+    "sedi_exp",
+    "sewer_in",
+    "erosion",
+    "deposition",
+    "gross_eros",
+    "gross_depo",
+]
+
+
+def _assert_subcatchment_sediment_balance(postprocess_obj, gdf_subcatchments):
+    """Assert the sediment balance columns of every subcatchment.
+
+    Every subcatchment polygon is rasterized on the model grid (pixel centres,
+    exact as the polygons follow the pixel borders) and its sediment balance is
+    computed with ``calculate_sediment_balance``, independent of the other
+    (possibly nested) subcatchments.
+    """
+    from rasterio.features import rasterize
+
+    assert set(SUBCATCHMENT_BALANCE_COLUMNS) <= set(gdf_subcatchments.columns)
+    shape = postprocess_obj.modelinput.mask.arr.shape
+    transform = postprocess_obj.rp.rasterio_profile["transform"]
+    for _, row in gdf_subcatchments.iterrows():
+        mask = rasterize([(row.geometry, 1)], out_shape=shape, transform=transform)
+        elements = SimpleNamespace(arr=np.where(mask == 1, row["id"], 0))
+        expected = postprocess_obj.calculate_sediment_balance(elements).iloc[0]
+        for column in SUBCATCHMENT_BALANCE_COLUMNS:
+            if column == "sdout_ha":
+                continue
+            np.testing.assert_allclose(row[column], expected[column], rtol=1e-6)
+        np.testing.assert_allclose(
+            row["sdout_ha"], row["sedi_out"] / 1000 / (row["area"] / 10000)
+        )
+    assert (gdf_subcatchments["sedi_out"] > 0).all()
+    assert "AREA_HA" not in gdf_subcatchments.columns
+    assert "eSTE" not in gdf_subcatchments.columns
+
+
 def test_calculate_sediment_balance_raster(postprocess_obj):
     """Test the sediment balance on a raster factory object (parcels)."""
     compositelanduse = postprocess_obj.modelinput.compositelanduse
@@ -777,10 +821,10 @@ def test_vct_buffers_property(postprocess_obj):
     assert buffers.vct_subcatchments is None
 
 
-def test_identify_subcatchments_to_buffers(postprocess_obj):
-    """Test identify_subcatchments_to_buffers workflow and coupled output."""
+def test_identify_subcatchments_buffers(postprocess_obj):
+    """Test identify_subcatchments for buffers and coupled output."""
 
-    out = postprocess_obj.identify_subcatchments_to_buffers()
+    out = postprocess_obj.identify_subcatchments("vct_buffers", individually=False)
 
     assert out.exists()
     assert out.parent == postprocess_obj.postprocessing_folder
@@ -799,6 +843,7 @@ def test_identify_subcatchments_to_buffers(postprocess_obj):
     assert sorted(subcatchments.geodata["id"].astype(int).tolist()) == sorted(
         postprocess_obj.vct_buffers.geodata["id"].astype(int).tolist()
     )
+    _assert_subcatchment_sediment_balance(postprocess_obj, subcatchments.geodata)
 
 
 def test_calculate_sediment_balance_buffers_raster(postprocess_obj):
@@ -867,6 +912,7 @@ def test_identify_subcatchments_multiple_poi(postprocess_obj):
     assert sorted(subcatchments.geodata["id"].astype(int).tolist()) == [11, 12]
     assert "target_id" not in subcatchments.geodata.columns
     assert "VALUE" not in subcatchments.geodata.columns
+    _assert_subcatchment_sediment_balance(postprocess_obj, subcatchments.geodata)
 
 
 @pytest.mark.parametrize(
@@ -952,6 +998,9 @@ def test_identify_priority_areas(
     point_ids = sorted(priority_points.geodata["id"].astype(int).tolist())
     subcatchment_ids = sorted(priority_subcatchments.geodata["id"].astype(int).tolist())
     assert subcatchment_ids == point_ids
+    _assert_subcatchment_sediment_balance(
+        postprocess_obj, priority_subcatchments.geodata
+    )
 
     # Both outputs are sorted from highest to lowest selection value.
     point_values = priority_points.geodata["source_val"].astype(float).tolist()
@@ -975,12 +1024,20 @@ def test_identify_priority_areas(
         assert "cumperc" in priority_subcatchments.geodata.columns
 
         cumperc = pd.to_numeric(
-            priority_points.geodata["cumperc"], errors="coerce"
-        ).dropna()
-        assert not cumperc.empty
+            priority_points.geodata.sort_values("id")["cumperc"], errors="coerce"
+        )
+        # every priority has a cumulative contribution, increasing with the
+        # priority order, and only the last round exceeds the threshold
+        # (tied points of one round share their cumulative contribution)
+        assert not cumperc.isna().any()
+        assert cumperc.is_monotonic_increasing
         assert (cumperc >= 0).all()
         assert (cumperc <= 100).all()
-        assert bool((cumperc > float(threshold)).any())
+        assert cumperc.iloc[-1] >= float(threshold)
+        assert (cumperc[cumperc < cumperc.iloc[-1]] < float(threshold)).all()
+        np.testing.assert_allclose(
+            priority_subcatchments.geodata.sort_values("id")["cumperc"], cumperc
+        )
 
 
 def test_summarize_model_input_rasters(postprocess_obj, caplog):
