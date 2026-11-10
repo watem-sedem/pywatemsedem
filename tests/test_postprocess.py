@@ -1205,12 +1205,37 @@ def test_summarize_model_input_rasters(postprocess_obj, caplog):
     rel_columns = [c for c in row.index if c.startswith("rel_")]
     assert len(rel_columns) == 7
     np.testing.assert_allclose(row[rel_columns].sum(), 100.0)
-    # units: area in ha, relative area in %, counts without unit
+    # ktc and C-factor per landuse, without nodata and the ktc value 9999
+    arr_landuse_full = postprocess_obj.modelinput.compositelanduse.arr
+    for name, raster, excluded in [
+        ("ktc", postprocess_obj.modelinput.ktc, [9999]),
+        ("cfactor", postprocess_obj.modelinput.cfactor, []),
+    ]:
+        arr = raster.arr.astype(np.float64)
+        valid = arr_mask & (arr != raster.rp.nodata) & ~np.isin(arr, excluded)
+        for landuse, selection in [
+            ("parcels", arr_landuse_full > 0),
+            ("grass_strips", arr_landuse_full == -6),
+        ]:
+            values = arr[valid & selection]
+            assert values.size > 0
+            np.testing.assert_allclose(
+                row[f"mean_{name}_{landuse}"], values.mean(), rtol=1e-6
+            )
+            np.testing.assert_allclose(
+                row[f"std_{name}_{landuse}"], values.std(), rtol=1e-6
+            )
+    # grass strips have a lower C-factor than the parcels
+    assert row["mean_cfactor_grass_strips"] < row["mean_cfactor_parcels"]
+    # units: area in ha, relative area in %, ktc in m, counts and C-factor
+    # without unit
     units = df.set_index("statistic")["unit"]
     assert units["catchment_area"] == "ha"
     assert units["rel_parcel_area"] == "%"
     assert units["n_parcels"] == "-"
-    assert set(units) == {"ha", "%", "-"}
+    assert units["mean_ktc_parcels"] == "m"
+    assert units["std_cfactor_grass_strips"] == "-"
+    assert set(units) == {"ha", "%", "m", "-"}
     assert np.isnan(row["n_parcels_ntkerend"])
     assert np.isnan(row["n_grass_strips"])
 
@@ -1218,6 +1243,34 @@ def test_summarize_model_input_rasters(postprocess_obj, caplog):
         postprocess_obj.postprocessing_folder / "model_input_summary.csv"
     )
     pd.testing.assert_frame_equal(df_file, df, check_dtype=False)
+
+
+def test_summarize_model_input_no_grass_strip_pixels(postprocess_obj):
+    """Test the ktc and C-factor statistics are NaN without grass strip pixels."""
+    arr_mask = postprocess_obj.modelinput.mask.arr == 1
+    arr_landuse = postprocess_obj.modelinput.compositelanduse.arr.copy()
+    arr_landuse[arr_landuse == -6] = -4
+    rows = dict(
+        (name, value)
+        for name, value, _ in _landuse_raster_stats_with(
+            postprocess_obj, arr_landuse, arr_mask
+        )
+    )
+    for name in ["ktc", "cfactor"]:
+        assert np.isnan(rows[f"mean_{name}_grass_strips"])
+        assert np.isnan(rows[f"std_{name}_grass_strips"])
+        assert np.isfinite(rows[f"mean_{name}_parcels"])
+
+
+def _landuse_raster_stats_with(postprocess_obj, arr_landuse, arr_mask):
+    """Compute :meth:`PostProcess._landuse_raster_stats` with another landuse."""
+    compositelanduse = postprocess_obj.modelinput.compositelanduse
+    original = compositelanduse.arr
+    compositelanduse.arr = arr_landuse
+    try:
+        return postprocess_obj._landuse_raster_stats(arr_mask)
+    finally:
+        compositelanduse.arr = original
 
 
 def test_summarize_model_input_vectors(postprocess_obj, tmp_path, caplog):

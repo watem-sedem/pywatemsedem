@@ -3961,7 +3961,8 @@ class PostProcess(Factory):
         -------
         pandas.DataFrame
             One row per statistic, with the columns *statistic*, *value* and
-            *unit* (``ha``, ``%`` or ``-`` for counts). The statistics are:
+            *unit* (``ha``, ``%``, ``m`` or ``-`` for counts and the C-factor).
+            The statistics are:
 
             - *catchment_area* (float): area of the catchment (ha), from the
               mask raster.
@@ -3984,6 +3985,19 @@ class PostProcess(Factory):
               classes -1 to -5 in the composite landuse raster (ha).
             - *rel_<area>* (float): share of every area above (except the
               catchment area) in the catchment area (%).
+            - *mean_ktc_parcels*, *std_ktc_parcels*, *mean_ktc_grass_strips*,
+              *std_ktc_grass_strips* (float): mean and standard deviation of
+              the ktc of the parcel and grass strip pixels (m), from
+              ``self.modelinput.ktc``.
+            - *mean_cfactor_parcels*, *std_cfactor_parcels*,
+              *mean_cfactor_grass_strips*, *std_cfactor_grass_strips* (float):
+              mean and standard deviation of the C-factor of the parcel and
+              grass strip pixels (-), from ``self.modelinput.cfactor``.
+
+            The parcel and grass strip pixels are taken from the composite
+            landuse raster (landuse > 0 and -6), also when vectors are given.
+            Nodata pixels and the ktc value 9999 are excluded, see
+            :meth:`_landuse_raster_stats`.
 
             If the parcel or grass strip areas are computed with the vectors,
             the relative areas do not exactly sum up to 100 %.
@@ -4050,9 +4064,53 @@ class PostProcess(Factory):
                     rows.append((f"rel_{name}", relative, "%"))
             else:
                 rows.append((name, value, "-"))
+        rows.extend(self._landuse_raster_stats(arr_mask))
         df = pd.DataFrame(rows, columns=["statistic", "value", "unit"])
         df.to_csv(self.postprocessing_folder / "model_input_summary.csv", index=False)
         return df
+
+    def _landuse_raster_stats(self, arr_mask):
+        """Compute the mean and standard deviation of ktc and C-factor per landuse.
+
+        The statistics are computed for the parcels (landuse > 0) and the grass
+        strips (landuse -6) of the composite landuse raster, on the pixels in
+        the catchment. Nodata pixels and the ktc value 9999 (no transport
+        capacity limit) are excluded. If no pixel of a landuse is left, the
+        statistics are NaN.
+
+        Parameters
+        ----------
+        arr_mask: numpy.ndarray
+            Boolean array, True for the pixels in the catchment.
+
+        Returns
+        -------
+        list of tuple
+            ``(statistic, value, unit)`` per statistic, see
+            :meth:`summarize_model_input`.
+        """
+        arr_landuse = self.modelinput.compositelanduse.arr
+        landuses = {
+            "parcels": arr_mask & (arr_landuse > 0),
+            "grass_strips": arr_mask & (arr_landuse == -6),
+        }
+        rasters = {
+            "ktc": (self.modelinput.ktc, "m", [9999]),
+            "cfactor": (self.modelinput.cfactor, "-", []),
+        }
+        rows = []
+        for name, (raster, unit, excluded) in rasters.items():
+            arr = np.asarray(raster.arr, dtype=np.float64)
+            valid = np.isfinite(arr) & ~np.isin(arr, excluded)
+            if not pd.isna(raster.rp.nodata):
+                valid &= arr != raster.rp.nodata
+            for landuse, selection in landuses.items():
+                values = arr[selection & valid]
+                mean = np.mean(values) if values.size else np.nan
+                std = np.std(values) if values.size else np.nan
+                rows.append((f"mean_{name}_{landuse}", mean, unit))
+                rows.append((f"std_{name}_{landuse}", std, unit))
+        return rows
 
     def _clip_to_catchment(self, gdf):
         """Clip polygons to the catchment polygon (``self.modelinput.vct_mask``).
@@ -4307,97 +4365,6 @@ def _priority_valid_mask(arr_sedi_out, nodata):
         Boolean mask of valid (non-nodata) cells.
     """
     return ~np.isnan(arr_sedi_out) if pd.isna(nodata) else arr_sedi_out != nodata
-
-
-# ============================================================================
-# TODO: MODULE-LEVEL FUNCTIONS NOT YET USED BY postprocess.ipynb
-# ============================================================================
-# The following module-level functions are implemented but not called
-# (directly or indirectly) by postprocess.ipynb. These are reserved for
-# future workflow extensions or advanced use cases.
-#
-# - get_stats_ktc
-# - get_stats_cfactor
-
-
-def get_stats_ktc(rst_ktc, rst_prckrt):
-    """Get statistics ktc-raster for specific land-uses
-
-    The mean and  standard deviation of the ktc raster is computed,
-    for the lande-use 'agriculture' and 'grass strips'.
-
-    Parameters
-    ----------
-    rst_ktc: str or pathlib.Path
-        File path of ktc raster.
-    rst_prckrt: str or pathlib.Path
-        File path WaTEM/SEDEM 'perceelskaart' raster
-
-    Returns
-    -------
-    output: dictionary
-        Dictionary with statistics of ktc for all agriculture and grass strip (gs)
-        pixels. Keys:
-
-        - *mean_ktc_agr* (float): mean ktc value of all agriculture pixels.
-        - *std_ktc_agr* (float): standard deviation of all agriculture pixels.
-        - *mean_ktc_gs* (float): median ktc value of all grass strip pixels.
-        - *std_ktc_gs* (float): standard deviation of all grass strip pixels.
-    """
-    output = {}
-
-    arr_prckrt, _ = load_raster(rst_prckrt)
-    arr_ktc, _ = load_raster(rst_ktc)
-
-    cond = arr_prckrt > 0
-    output["mean_ktc_agr"] = np.median(arr_ktc[cond]) if np.sum(cond) != 0 else np.nan
-    output["std_ktc_agr"] = np.std(arr_ktc[cond]) if np.sum(cond) != 0 else np.nan
-
-    cond = arr_prckrt == -6
-    output["mean_ktc_gs"] = np.mean(arr_ktc[cond]) if np.sum(cond) != 0 else np.nan
-    output["std_ktc_gs"] = np.std(arr_ktc[cond]) if np.sum(cond) != 0 else np.nan
-
-    return output
-
-
-def get_stats_cfactor(rst_cfactor, rst_prckrt):
-    """Get statistics ktc-raster for specific land-uses
-
-    The mean and standard deviation of the cfactor raster is computed,
-    for the lande-use 'agriculture' and 'grass strips.
-
-    Parameters
-    ----------
-    rst_cfactor: str or pathlib.Path
-        File path of ktc raster.
-    rst_prckrt: str or pathlib.Path
-        File path of WaTEM/SEDEM 'perceelskaart' raster
-
-    Returns
-    -------
-    output: dictionary
-        Dictionary with statistics of ktc for all agriculture and grass strip (gs)
-        pixels. Keys:
-
-        - *mean_cfactor_agr* (float): mean ktc value of all agriculture pixels.
-        - *std_cfactor_agr* (float): standard deviation of all agriculture pixels.
-        - *mean_cfactor_gs* (float): median ktc value of all grass strip pixels.
-        - *std_cfactor_gs* (float): standard deviation of all grass strip pixels.
-    """
-    output = {}
-
-    arr_prckrt, _ = load_raster(rst_prckrt)
-    arr_ktc, _ = load_raster(rst_cfactor)
-
-    cond = arr_prckrt > 0
-    output["mean_cfactor_agr"] = np.mean(arr_ktc[cond]) if np.sum(cond) != 0 else np.nan
-    output["std_cfactor_agr"] = np.std(arr_ktc[cond]) if np.sum(cond) != 0 else np.nan
-
-    cond = arr_prckrt == -6
-    output["mean_cfactor_gs"] = np.mean(arr_ktc[cond]) if np.sum(cond) != 0 else np.nan
-    output["std_cfactor_gs"] = np.std(arr_ktc[cond]) if np.sum(cond) != 0 else np.nan
-
-    return output
 
 
 def compute_netto_erosion_parcels(
