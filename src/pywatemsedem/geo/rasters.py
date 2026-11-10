@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 from pathlib import Path
 
+import geopandas as gpd
 import matplotlib.pyplot as plt
 import numpy as np
 import rasterio
@@ -134,6 +135,50 @@ class AbstractRaster:
                 self._arr = self.rp.nodata * np.ones(self._arr.shape)
             else:
                 self._arr = set_no_data_arr(self._arr, arr_mask, self.rp.nodata)
+
+    def to_points(self, column="value", exclude_zero=True):
+        """Convert the valid pixels of the raster to points.
+
+        Every valid pixel becomes a point at the pixel centre. Pixels with the
+        nodata value or a non-finite value are not valid, neither are pixels
+        with value zero if ``exclude_zero`` is True. This is the counterpart
+        of :func:`pywatemsedem.geo.vectors.AbstractVector.rasterize`.
+
+        Parameters
+        ----------
+        column : str, default "value"
+            Name of the column holding the pixel value.
+        exclude_zero : bool, default True
+            Do not convert pixels with value zero.
+
+        Returns
+        -------
+        geopandas.GeoDataFrame
+            One point per valid pixel, ordered by row and column, with the
+            pixel value (``column``) and the 1-based ``row`` and ``col`` of the
+            pixel (as in the WaTEM/SEDEM routing table). The crs is the epsg of
+            the raster properties (None if not defined).
+        """
+        arr = np.asarray(self.arr)
+        valid = np.isfinite(arr)
+        nodata = self.rp.nodata
+        if nodata is not None and not np.isnan(nodata):
+            valid &= arr != nodata
+        if exclude_zero:
+            valid &= arr != 0
+        rows, cols = np.nonzero(valid)
+
+        x_left, _, _, y_upper = self.rp.bounds
+        resolution = self.rp.resolution
+        epsg = self.rp.epsg
+        return gpd.GeoDataFrame(
+            {column: arr[rows, cols], "row": rows + 1, "col": cols + 1},
+            geometry=gpd.points_from_xy(
+                x_left + (cols + 0.5) * resolution,
+                y_upper - (rows + 0.5) * resolution,
+            ),
+            crs=f"EPSG:{epsg}" if epsg is not None else None,
+        )
 
     def write(self, outfile_path, format="idrisi", dtype=None, nodata=None):
         """Write raster data to disk.

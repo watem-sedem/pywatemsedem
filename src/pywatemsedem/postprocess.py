@@ -10,11 +10,10 @@ import pandas as pd
 import shapely
 
 from pywatemsedem.catchment import Catchment
-from pywatemsedem.defaults import SAGA_FLAGS
 from pywatemsedem.geo.factory import Factory
+from pywatemsedem.geo.rasters import RasterMemory
 from pywatemsedem.geo.utils import (
     create_filename,
-    execute_saga,
     load_raster,
     raster_array_to_pandas_dataframe,
     raster_dataframe_to_arr,
@@ -78,6 +77,8 @@ class PostProcess(Factory):
         self._routing_non_river = None
         self._routing_river = None
         self._routing_non_sinks = None
+        self._routing_pits = None
+        self._vct_routing_pits = None
         self._vct_routing = None
         self._vct_routing_missing = None
         self._vct_routing_non_river = None
@@ -143,7 +144,6 @@ class PostProcess(Factory):
         attr_name,
         geometry_type,
         field_name,
-        plot_title=None,
         init_subcatchments=False,
         ensure_internal_id=True,
     ):
@@ -160,9 +160,6 @@ class PostProcess(Factory):
             ``"Polygon"``).
         field_name : str
             Field name used in error messages.
-        plot_title : str, optional
-            Title for the attached plot helper. If provided, a ``plot()``
-            method is attached to the vector object.
         init_subcatchments : bool, default False
             If ``True``, initialise ``vct_subcatchments`` to ``None``.
         ensure_internal_id : bool, default True
@@ -189,8 +186,7 @@ class PostProcess(Factory):
 
         setattr(self, attr_name, vector_obj)
 
-        if plot_title is not None:
-            self._attach_vector_plot(vector_obj, title=plot_title)
+        self._attach_vector_plot(vector_obj)
 
     def _ensure_id_column_on_gdf(self, gdf):
         """Ensure a GeoDataFrame has an integer ``id`` column.
@@ -352,6 +348,165 @@ class PostProcess(Factory):
         )
 
     @property
+    def routing_pits(self):
+        """Return the routing pits raster.
+
+        If the raster does not exist yet, it is created via
+        :meth:`make_routing_pits`. If the routing has no pits, no raster is
+        generated and ``None`` is returned.
+        """
+        if self._routing_pits is None:
+            rst_out = self.make_routing_pits()
+            if rst_out is None:
+                return None
+            self.routing_pits = rst_out
+        return self._routing_pits
+
+    @routing_pits.setter
+    def routing_pits(self, raster):
+        """Set the routing pits raster.
+
+        Parameters
+        ----------
+        raster: pathlib.Path or str
+            Path to an existing routing pits raster.
+        """
+        if self.mask is None:
+            self.mask = self.modelinput.mask.file_path
+        self._routing_pits = self.raster_factory(raster, flag_mask=False)
+
+    def make_routing_pits(self):
+        """Make a raster with the pits in the routing.
+
+        A pit is a pixel in the model domain that is not the source of any
+        routing arrow in ``self.modeloutput.routing``: the water and sediment
+        flowing into a pit do not drain onward. River pixels, sewer pixels
+        (non-zero ``self.modeloutput.sewer_in``) and outlet pixels
+        (``self.modelinput.outlet``, if available) are sinks by design and are
+        not considered as pits.
+
+        Every pit gets a unique id, ordered from the highest to the lowest
+        incoming sediment (``self.modeloutput.sedi_in``): id 1 is the pit
+        receiving most sediment. Other pixels in the model domain are zero,
+        pixels outside the model domain are nodata. The raster is written to
+        ``routing_pits.rst`` in ``self.postprocessing_folder``. As the raster
+        holds an id per pit, it can be used directly as elements in
+        :meth:`calculate_sediment_balance`.
+
+        Returns
+        -------
+        rst_out: pathlib.Path or None
+            Path to the created routing pits raster, None if the routing has
+            no pits.
+        """
+        nodata = self.rp.nodata
+        arr_mask = self.modelinput.mask.arr
+        if pd.isna(nodata):
+            in_domain = ~np.isnan(arr_mask)
+        else:
+            in_domain = arr_mask != nodata
+
+        # pixels that are the source of a routing arrow (routing is 1-based)
+        df_routing = self.modeloutput.routing
+        source_rows = df_routing["row"].to_numpy() - 1
+        source_cols = df_routing["col"].to_numpy() - 1
+        is_source = np.zeros(arr_mask.shape, dtype=bool)
+        is_source[source_rows, source_cols] = True
+
+        # river, sewer and outlet pixels are sinks by design
+        is_sink = self.modelinput.compositelanduse.arr == -1
+        arr_sewer_in = self.modeloutput.sewer_in.arr
+        if pd.isna(nodata):
+            is_sink |= ~np.isnan(arr_sewer_in) & (arr_sewer_in != 0)
+        else:
+            is_sink |= (arr_sewer_in != nodata) & (arr_sewer_in != 0)
+        try:
+            is_sink |= self.modelinput.outlet.arr == 1
+        except OSError:
+            logger.info("No outlet raster available, outlets are not excluded.")
+
+        is_pit = in_domain & ~is_source & ~is_sink
+        n_pits = int(is_pit.sum())
+        if n_pits == 0:
+            logger.warning("No pits found in the routing, no raster generated.")
+            return None
+        logger.info(f"{n_pits} pits found in the routing.")
+
+        # number the pits from the highest to the lowest incoming sediment
+        rows, cols = np.nonzero(is_pit)
+        arr_sedi_in = _raster_values(self.modeloutput.sedi_in.arr, nodata)
+        order = np.argsort(-arr_sedi_in[rows, cols], kind="stable")
+        arr = np.where(in_domain, 0, nodata).astype(np.int32)
+        arr[rows[order], cols[order]] = np.arange(1, n_pits + 1)
+
+        rst_out = self.postprocessing_folder / "routing_pits.rst"
+        write_arr_as_rst(arr, rst_out, "int32", self.rp.rasterio_profile)
+        return rst_out
+
+    @property
+    def vct_routing_pits(self):
+        """Return the routing pits point vector object.
+
+        If the vector does not exist yet, it is created via
+        :meth:`make_routing_pits_vct`. If the routing has no pits (see
+        :attr:`routing_pits`), no vector is generated and ``None`` is returned.
+        The subcatchment of every pit can be delineated with
+        ``identify_subcatchments("vct_routing_pits")``.
+        """
+        if self._vct_routing_pits is None:
+            vct_out = self.make_routing_pits_vct()
+            if vct_out is None:
+                return None
+            self.vct_routing_pits = vct_out
+        return self._vct_routing_pits
+
+    @vct_routing_pits.setter
+    def vct_routing_pits(self, vector_input):
+        """Set the routing pits vector object from a file path.
+
+        Parameters
+        ----------
+        vector_input: pathlib.Path or str
+            Path to an existing routing pits vector shapefile. The file is
+            loaded via :meth:`vector_factory` so the result exposes
+            ``.file_path`` and ``.geodata``.
+        """
+        self._set_vector_from_input(
+            vector_input,
+            "_vct_routing_pits",
+            "Point",
+            "vct_routing_pits",
+            init_subcatchments=True,
+        )
+
+    def make_routing_pits_vct(self):
+        """Make a point vector file of the routing pits.
+
+        Every pit of :attr:`routing_pits` becomes a point at the pixel centre
+        (see :func:`pywatemsedem.geo.rasters.AbstractRaster.to_points`) with
+        the pit ``id``, the 1-based ``row`` and ``col`` of the pixel and the
+        incoming sediment ``sedi_in`` (kg), ordered by ``id`` (from the highest
+        to the lowest incoming sediment).
+
+        Returns
+        -------
+        vct_out: pathlib.Path or None
+            Path to the created routing pits vector shapefile, None if the
+            routing has no pits.
+        """
+        if self.routing_pits is None:
+            return None
+        gdf = self.routing_pits.to_points(column="id")
+        arr_sedi_in = _raster_values(self.modeloutput.sedi_in.arr, self.rp.nodata)
+        gdf["sedi_in"] = arr_sedi_in[gdf["row"] - 1, gdf["col"] - 1]
+        gdf = gdf.sort_values("id").reset_index(drop=True)
+
+        vct_out = self.postprocessing_folder / "routing_pits.shp"
+        self._unlink_vector_dataset(vct_out)
+        gdf.to_file(vct_out, spatial_index="YES")
+        return vct_out
+
+    @property
     def vct_routing(self):
         """Return the routing vector object.
 
@@ -379,7 +534,6 @@ class PostProcess(Factory):
             "_vct_routing",
             "LineString",
             "vct_routing",
-            plot_title="Catchment mask + rivers + routing",
         )
 
     def _finalize_routing_vct(self, file_path):
@@ -482,7 +636,6 @@ class PostProcess(Factory):
             "_vct_routing_missing",
             "LineString",
             "vct_routing_missing",
-            plot_title="Catchment mask + rivers + missing routing",
         )
 
     def make_routing_missing_vct(self, extent=None, tile_number=None, tag=""):
@@ -539,7 +692,6 @@ class PostProcess(Factory):
             "_vct_routing_non_river",
             "LineString",
             "vct_routing_non_river",
-            plot_title="Catchment mask + rivers + non-river routing",
         )
 
     def make_routing_non_river_vct(self, extent=None, tile_number=None, tag=""):
@@ -596,7 +748,6 @@ class PostProcess(Factory):
             "_vct_routing_non_sinks",
             "LineString",
             "vct_routing_non_sinks",
-            plot_title="Catchment mask + rivers + non-sinks routing",
         )
 
     def make_routing_non_sinks_vct(self, extent=None, tile_number=None, tag=""):
@@ -653,7 +804,6 @@ class PostProcess(Factory):
             "_vct_routing_river",
             "LineString",
             "vct_routing_river",
-            plot_title="Catchment mask + rivers + river routing",
         )
 
     def make_routing_river_vct(self, extent=None, tile_number=None, tag=""):
@@ -712,7 +862,6 @@ class PostProcess(Factory):
             "_vct_routing_outside_catchment",
             "LineString",
             "vct_routing_outside_catchment",
-            plot_title="Catchment mask + rivers + routing outside catchment",
         )
 
     def select_routing_to_outside_catchment(self):
@@ -765,7 +914,6 @@ class PostProcess(Factory):
             "_vct_sedi_export",
             "Point",
             "vct_sedi_export",
-            plot_title="Catchment mask + rivers + sediment export",
         )
 
     def make_sedi_export_vct(self):
@@ -781,7 +929,7 @@ class PostProcess(Factory):
             / f"{self.modeloutput.sedi_export.file_path.stem}.shp"
         )
         _convert_rst_sinks_to_vct(
-            self.modeloutput.sedi_export.file_path, vct_out, "river", self.epsg
+            self.modeloutput.sedi_export, vct_out, "river", self.epsg
         )
         return vct_out
 
@@ -807,7 +955,6 @@ class PostProcess(Factory):
             "_vct_river",
             "LineString",
             "vct_river",
-            plot_title="Catchment mask + river",
             ensure_internal_id=False,
         )
         self._vct_sedi_export_segments = None
@@ -837,7 +984,6 @@ class PostProcess(Factory):
             "_vct_sedi_export_segments",
             "LineString",
             "vct_sedi_export_segments",
-            plot_title="Catchment mask + sediment export per river segment",
         )
 
     def make_sedi_export_segments_vct(self):
@@ -935,7 +1081,6 @@ class PostProcess(Factory):
             "_vct_sewer_in",
             "Point",
             "vct_sewer_in",
-            plot_title="Catchment mask + rivers + sewer inflow",
         )
 
     def make_sewer_in_vct(self):
@@ -951,7 +1096,7 @@ class PostProcess(Factory):
             / f"{self.modeloutput.sewer_in.file_path.stem}.shp"
         )
         _convert_rst_sinks_to_vct(
-            self.modeloutput.sewer_in.file_path, vct_out, "sewer", self.epsg
+            self.modeloutput.sewer_in, vct_out, "sewer", self.epsg
         )
         return vct_out
 
@@ -982,7 +1127,6 @@ class PostProcess(Factory):
             "_vct_sinks",
             "Point",
             "vct_sinks",
-            plot_title="Catchment mask + rivers + sinks",
         )
 
     def merge_vct_sinks(self):
@@ -1066,7 +1210,6 @@ class PostProcess(Factory):
             "_vct_grass_strips",
             "Polygon",
             "vct_grass_strips",
-            plot_title="Catchment mask + rivers + grass strips",
         )
 
         gdf_grass = self._vct_grass_strips.geodata.copy()
@@ -1221,7 +1364,6 @@ class PostProcess(Factory):
             "_vct_poi",
             "Point",
             "vct_poi",
-            plot_title="Catchment mask + rivers + points of interest",
             init_subcatchments=True,
             ensure_internal_id=False,
         )
@@ -1252,7 +1394,6 @@ class PostProcess(Factory):
             "_vct_priority_points",
             "Point",
             "vct_priority_points",
-            plot_title="Catchment mask + rivers + priority points",
             init_subcatchments=True,
             ensure_internal_id=False,
         )
@@ -1335,7 +1476,6 @@ class PostProcess(Factory):
             "_vct_buffers",
             "Polygon",
             "vct_buffers",
-            plot_title="Catchment mask + rivers + buffers",
             init_subcatchments=True,
         )
 
@@ -1420,7 +1560,6 @@ class PostProcess(Factory):
             "_vct_buffers",
             "Polygon",
             "vct_buffers",
-            plot_title="Catchment mask + rivers + buffers",
             init_subcatchments=True,
             ensure_internal_id=False,
         )
@@ -1738,7 +1877,7 @@ class PostProcess(Factory):
         self,
         vector_obj,
         default_kwargs,
-        title,
+        title=None,
         ax=None,
         show_mask=True,
         show_river=True,
@@ -1762,8 +1901,8 @@ class PostProcess(Factory):
             Vector object with a ``geodata`` GeoDataFrame attribute.
         default_kwargs : dict
             Default plot keyword arguments by geometry type.
-        title : str
-            Plot title.
+        title : str, optional
+            Plot title. If ``None``, no title is drawn.
         ax : matplotlib.axes.Axes, optional
             Axes to plot on. If ``None``, a new figure/axes is created.
         show_mask : bool, default True
@@ -1856,11 +1995,12 @@ class PostProcess(Factory):
             )
 
         ax.set_aspect("equal")
-        ax.set_title(title)
+        if title is not None:
+            ax.set_title(title)
         plt.tight_layout()
         return ax
 
-    def _attach_vector_plot(self, vector_obj, title="Vector"):
+    def _attach_vector_plot(self, vector_obj):
         """Attach a context-aware ``plot`` method to a vector object.
 
         The injected plotting helper overlays the catchment mask and river network,
@@ -1868,25 +2008,24 @@ class PostProcess(Factory):
         coloring, and labels vector features.
 
         Line, point, and polygon geometries are rendered using GeoPandas plotting
-        with the same options interface.
+        with the same options interface. The attached ``plot()`` takes an
+        optional ``title``; without it, no title is drawn.
 
         Parameters
         ----------
         vector_obj : object
             Vector-like object that exposes a ``geodata`` GeoDataFrame.
-        title : str, optional
-            Plot title used by the attached helper, by default ``"Vector"``.
         """
         if vector_obj is None:
             return
 
         default_kwargs = self._default_vector_plot_kwargs(vector_obj)
 
-        def plot(ax=None, title=title, **kwargs):
+        def plot(ax=None, title=None, **kwargs):
             return self._plot_attached_vector(
                 vector_obj,
                 default_kwargs,
-                title,
+                title=title,
                 ax=ax,
                 **kwargs,
             )
@@ -2132,7 +2271,7 @@ class PostProcess(Factory):
         alpha=0.6,
         edgecolor="white",
         linewidth=0.5,
-        title="Subcatchments",
+        title=None,
         overlay_obj=None,
         overlay_kwargs=None,
         **kwargs,
@@ -2159,8 +2298,8 @@ class PostProcess(Factory):
             Edge color of subcatchment polygons.
         linewidth : float, default 0.5
             Line width of subcatchment edges.
-        title : str, default "Subcatchments"
-            Plot title.
+        title : str, optional
+            Plot title. If ``None``, no title is drawn.
         overlay_obj : object, optional
             Optional overlay vector object to plot on top.
         overlay_kwargs : dict, optional
@@ -2209,7 +2348,8 @@ class PostProcess(Factory):
             )
 
         ax.set_aspect("equal")
-        ax.set_title(title)
+        if title is not None:
+            ax.set_title(title)
         plt.tight_layout()
         return ax
 
@@ -2240,7 +2380,7 @@ class PostProcess(Factory):
             alpha=0.6,
             edgecolor="white",
             linewidth=0.5,
-            title="Catchment mask + rivers + buffer subcatchments",
+            title=None,
             **kwargs,
         ):
             from types import SimpleNamespace
@@ -2394,7 +2534,7 @@ class PostProcess(Factory):
             alpha=0.6,
             edgecolor="white",
             linewidth=0.5,
-            title="Catchment mask + rivers + POI subcatchments",
+            title=None,
             **kwargs,
         ):
             overlay_kwargs = {
@@ -3014,9 +3154,6 @@ class PostProcess(Factory):
         """
         nodata = self.rp.nodata
         arr = selection["arr"]
-        minx, miny, _, _ = self.rp.gdal_profile["minmax"]
-        res = self.rp.resolution
-        nrows = arr.shape[0]
         while True:
             if nrounds is not None and selection["rounds"] >= nrounds:
                 return
@@ -3044,19 +3181,11 @@ class PostProcess(Factory):
             cumperc = 100 * selection["cumulative"] / total if total != 0 else np.nan
             arr[mask_round] = nodata
 
-            for i, (row, col) in enumerate(zip(rows, cols)):
-                selection["points"].append(
-                    {
-                        "id": first_id + i,
-                        "source_val": source_value,
-                        "row": int(row) + 1,
-                        "col": int(col) + 1,
-                        "cumperc": cumperc,
-                        "geometry": shapely.geometry.Point(
-                            minx + (col + 0.5) * res, miny + (nrows - row - 0.5) * res
-                        ),
-                    }
-                )
+            points = RasterMemory(arr_target_ids, self.rp).to_points(column="id")
+            points["source_val"] = source_value
+            points["cumperc"] = cumperc
+            columns = ["id", "source_val", "row", "col", "cumperc", "geometry"]
+            selection["points"].extend(points[columns].to_dict("records"))
             selection["rounds"] += 1
 
     def _write_priority_points(self, selection, folder, cumperc=False):
@@ -3943,88 +4072,8 @@ class PostProcess(Factory):
     # (directly or indirectly) by postprocess.ipynb. These are reserved for
     # future workflow extensions or advanced use cases.
     #
-    # - identify_sinks_in_routing
     # - split_sewerin
     # - intersect_sedi_outparcels_with_subcatchments
-
-    def identify_sinks_in_routing(self, catchment_name, scenario_label):
-        """Identify sinks based on whether more than one routing vector goes to a pixel.
-
-        Parameters
-        ----------
-        catchment_name : str
-            Name of the catchment (used for output file naming).
-        scenario_label : int or str
-            Scenario label (used for output file naming).
-        """
-
-        logger.info("Looking for sinks in routing...")
-        txt = self.files["txt_routing"]
-        if txt.exists():
-            # check if file is tab separated
-            with open(txt) as f:
-                first_line = f.readline()
-            if "\t" not in first_line:
-                df_routing = pd.read_csv(
-                    txt, sep=";"
-                )  # old model runs used ; as separator in routing file
-            else:
-                df_routing = pd.read_csv(txt, sep="\t")
-
-            Cnst = self.rp
-            # df_route = df_route.loc[(df_route.target1row != -99) & (
-            # df_route.target2row != -99)].copy()
-            # punten -99 zijn buiten modeldomein
-
-            arr_pfactor, profile = load_raster(self.files["rst_pkaart"])
-            df_pkaart = raster_array_to_pandas_dataframe(arr_pfactor, profile)
-            df_pkaart = df_pkaart[(df_pkaart["val"] == 1)]
-            df_routing = df_routing[["col", "row"]].copy()
-            df_routing.drop_duplicates(inplace=True)
-            df_routing["source"] = 1
-            df_pkaart = df_pkaart.merge(df_routing, on=["col", "row"], how="outer")
-            df_pkaart = df_pkaart.loc[df_pkaart["source"] != 1]
-
-            if not df_pkaart.empty:
-                df_pkaart["sourceX"] = (Cnst["minmax"][0] + (Cnst["res"] / 2)) + Cnst[
-                    "res"
-                ] * (df_pkaart["col"] - 1)
-                df_pkaart["sourceY"] = (Cnst["minmax"][1] + (Cnst["res"] / 2)) + Cnst[
-                    "res"
-                ] * (Cnst["nrows"] - df_pkaart["row"])
-                df_pkaart["geometry"] = df_pkaart.apply(
-                    lambda x: shapely.geometry.Point(
-                        float(x.sourceX), float(x.sourceY)
-                    ),
-                    axis=1,
-                )
-                CRS = {"init": Cnst["epsg"]}
-                gpd_bindomain = gpd.GeoDataFrame(
-                    df_pkaart, geometry="geometry", crs=CRS
-                )
-                vct_out = f"sinks_in_routing_{catchment_name}_s{scenario_label}.shp"
-
-                vct_out = self.postprocessing_folder / vct_out
-                gpd_bindomain.to_file(vct_out, spatial_index="YES")
-                msg = f"{gpd_bindomain.shape[0]} sinks in routing!"
-                logger.info(msg)
-
-                """
-                cmd_args = ['saga_cmd', 'shapes_grid', '0', '-SHAPES',
-                str(outshp)]
-                cmd_args += ['-GRIDS', str(self.perceelRST[
-                self.scenario.years[0]])]
-                cmd_args += ['-RESULT', str(outshp)]
-                cmd_args += ['-RESAMPLING', '0']
-                print(cmd_args)
-                execute_subprocess(cmd_args)
-                """
-
-            else:
-                logger.info("No sinks in routing")
-        else:
-            msg = "routing.txt does not exist!"
-            logger.error(msg)
 
     def split_sewerin(self, scenario_label):
         """Split the sewerin raster with the sewer_id raster.
@@ -4167,64 +4216,45 @@ def _replace_infinite_values(gdf, column):
     return gdf
 
 
-def _convert_rst_sinks_to_vct(rst_in, vct_out, kind, epsg="EPSG:31370"):
-    """Convert a sinks raster to a vector file.
+def _convert_rst_sinks_to_vct(raster, vct_out, kind, epsg="EPSG:31370"):
+    """Convert a sinks raster to a point vector file.
 
-    A sinks raster is defined as a raster holding captured sediment loads
-    (i.e. rst_sewer_in, rst_sedi_export).
+    A sinks raster is defined as a raster holding captured sediment loads in kg
+    (i.e. ``sewer_in``, ``sedi_export``). Every pixel with a load of at least
+    0.001 ton becomes a point (see
+    :func:`pywatemsedem.geo.rasters.AbstractRaster.to_points`), holding the
+    load in ton (``sediment``), the kind of sink (``type``) and the cumulative
+    load (``cumsum``, ton) and percentage (``cumperc``) from the highest to the
+    lowest load.
 
     Parameters
     ----------
-    rst_in: str or pathlib.Path
-        Input raster subject to convert to shape
+    raster: pywatemsedem.geo.rasters.AbstractRaster
+        Raster factory object of the sinks raster (kg).
     vct_out: str or pathlib.Path
         File path of the output point vector shapefile.
     kind: str
         'sewer' or 'river'
-    epsg: str, default "EPSG:31370"
+    epsg: str or int, default "EPSG:31370"
         EPSG code for the output vector CRS.
     """
     if kind not in ["river", "sewer"]:
         raise KeyError(f"{kind} of sink not in known.")
 
-    rst_in = Path(rst_in)
-    basename = rst_in.stem
-    _, profile = load_raster(rst_in)
-    nodata = profile["nodata"]
-
-    cmd_args = ["saga_cmd", SAGA_FLAGS, "shapes_grid", "3"]
-    cmd_args += ["-GRIDS", str(rst_in)]
-    cmd_args += ["-POINTS", str(vct_out)]
-    execute_saga(cmd_args)
-
-    gdf_out = gpd.read_file(vct_out)
-    value_col = basename[:11]
-    if pd.isna(nodata):
-        cond_valid = (~gdf_out[value_col].isna()) & (gdf_out[value_col] != 0)
-    else:
-        cond_valid = (
-            (gdf_out[value_col] != nodata)
-            & (~gdf_out[value_col].isna())
-            & (gdf_out[value_col] != 0)
-        )
-    gdf_out = gdf_out.loc[cond_valid].copy()
-
+    gdf_out = raster.to_points(column="sediment").drop(columns=["row", "col"])
     gdf_out = gdf_out.set_crs(epsg, allow_override=True)
     gdf_out["type"] = kind
-    gdf_out.rename(columns={basename[:11]: "sediment"}, inplace=True)
-    gdf_out["sediment"] = np.round(
-        gdf_out.sediment / 1000, 3
-    )  # convert from kg to tonnes
+    # convert from kg to ton
+    gdf_out["sediment"] = np.round(gdf_out["sediment"].astype(np.float64) / 1000, 3)
     # Drop very small sink loads that round to near-zero ton values.
     gdf_out = gdf_out.loc[gdf_out["sediment"] >= 0.001].copy()
-    gdf_out = gdf_out.sort_values("sediment", ascending=False)
+    gdf_out = gdf_out.sort_values("sediment", ascending=False, kind="stable")
     gdf_out["cumsum"] = gdf_out["sediment"].cumsum()
     if gdf_out.empty:
         gdf_out["cumperc"] = pd.Series(dtype=float)
     else:
         gdf_out["cumperc"] = (gdf_out["cumsum"] / (gdf_out["sediment"].sum())) * 100
-    gdf_out = gdf_out.reset_index()
-    gdf_out.drop(columns=["index"], inplace=True)
+    gdf_out = gdf_out.reset_index(drop=True)
     gdf_out.to_file(vct_out, spatial_index="YES")
 
 

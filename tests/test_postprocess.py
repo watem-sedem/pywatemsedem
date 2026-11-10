@@ -264,13 +264,16 @@ SUBCATCHMENT_BALANCE_COLUMNS = [
 ]
 
 
-def _assert_subcatchment_sediment_balance(postprocess_obj, gdf_subcatchments):
+def _assert_subcatchment_sediment_balance(
+    postprocess_obj, gdf_subcatchments, positive_sedi_out=True
+):
     """Assert the sediment balance columns of every subcatchment.
 
     Every subcatchment polygon is rasterized on the model grid (pixel centres,
     exact as the polygons follow the pixel borders) and its sediment balance is
     computed with ``calculate_sediment_balance``, independent of the other
-    (possibly nested) subcatchments.
+    (possibly nested) subcatchments. If ``positive_sedi_out``, sediment must
+    leave every subcatchment (not the case for the subcatchment of a pit).
     """
     from rasterio.features import rasterize
 
@@ -288,7 +291,8 @@ def _assert_subcatchment_sediment_balance(postprocess_obj, gdf_subcatchments):
         np.testing.assert_allclose(
             row["sdout_ha"], row["sedi_out"] / 1000 / (row["area"] / 10000)
         )
-    assert (gdf_subcatchments["sedi_out"] > 0).all()
+    if positive_sedi_out:
+        assert (gdf_subcatchments["sedi_out"] > 0).all()
     assert "AREA_HA" not in gdf_subcatchments.columns
     assert "eSTE" not in gdf_subcatchments.columns
 
@@ -369,6 +373,100 @@ def test_routing_river_property(postprocess_obj):
     assert len(routing_river) + len(postprocess_obj.routing_non_river) == len(routing)
     assert routing_river is postprocess_obj.routing_river
     assert routing_river.file_path.exists()
+
+
+def test_routing_pits_property(postprocess_obj):
+    """Test routing_pits holds the pixels without outgoing routing."""
+
+    assert postprocess_obj._routing_pits is None
+
+    pits = postprocess_obj.routing_pits
+    assert pits is postprocess_obj.routing_pits
+    assert pits.file_path == postprocess_obj.postprocessing_folder / "routing_pits.rst"
+    assert pits.file_path.exists()
+
+    nodata = postprocess_obj.rp.nodata
+    in_domain = postprocess_obj.modelinput.mask.arr != nodata
+    arr = pits.arr
+
+    # nodata outside the model domain, zero or a pit id inside
+    np.testing.assert_array_equal(arr[~in_domain], nodata)
+    assert np.all(arr[in_domain] >= 0)
+
+    # pits are numbered 1..n
+    ids = np.sort(arr[arr > 0])
+    np.testing.assert_array_equal(ids, np.arange(1, ids.size + 1))
+    assert ids.size == 8
+
+    # a pit is no routing source, no river, no sewer and no outlet
+    routing = postprocess_obj.modeloutput.routing
+    is_pit = arr > 0
+    rows, cols = np.nonzero(is_pit)
+    pit_coords = set(zip(rows + 1, cols + 1))
+    assert pit_coords.isdisjoint(zip(routing["row"], routing["col"]))
+    assert not np.any(postprocess_obj.modelinput.compositelanduse.arr[is_pit] == -1)
+    assert not np.any(postprocess_obj.modeloutput.sewer_in.arr[is_pit] > 0)
+    assert not np.any(postprocess_obj.modelinput.outlet.arr[is_pit] == 1)
+
+    # pit ids are ordered from the highest to the lowest incoming sediment
+    arr_sedi_in = postprocess_obj.modeloutput.sedi_in.arr
+    sedi_in_by_id = [arr_sedi_in[arr == i][0] for i in range(1, ids.size + 1)]
+    assert sedi_in_by_id == sorted(sedi_in_by_id, reverse=True)
+
+    # the raster can be used as elements in the sediment balance
+    df = postprocess_obj.calculate_sediment_balance(pits).sort_values("id")
+    assert df["id"].tolist() == ids.tolist()
+    np.testing.assert_allclose(df["sedi_in"], sedi_in_by_id, rtol=1e-4)
+    np.testing.assert_allclose(df["sedi_out"], 0)
+
+
+def test_routing_pits_none(postprocess_obj):
+    """Test routing_pits is None when every pixel is a routing source."""
+
+    nodata = postprocess_obj.rp.nodata
+    rows, cols = np.nonzero(postprocess_obj.modelinput.mask.arr != nodata)
+    postprocess_obj.modeloutput._routing = pd.DataFrame(
+        {"row": rows + 1, "col": cols + 1}
+    )
+
+    assert postprocess_obj.make_routing_pits() is None
+    assert postprocess_obj.routing_pits is None
+    assert not (postprocess_obj.postprocessing_folder / "routing_pits.rst").exists()
+    assert postprocess_obj.vct_routing_pits is None
+
+
+def test_vct_routing_pits_property(postprocess_obj):
+    """Test vct_routing_pits holds a point per pit of routing_pits."""
+
+    pits = postprocess_obj.vct_routing_pits
+    assert pits is postprocess_obj.vct_routing_pits
+    assert pits.file_path == postprocess_obj.postprocessing_folder / "routing_pits.shp"
+    assert pits.file_path.exists()
+
+    gdf = pits.geodata
+    arr = postprocess_obj.routing_pits.arr
+    assert gdf["id"].tolist() == list(range(1, int(arr.max()) + 1))
+    # every point lies on the pixel of its pit
+    np.testing.assert_array_equal(arr[gdf["row"] - 1, gdf["col"] - 1], gdf["id"])
+    arr_sedi_in = postprocess_obj.modeloutput.sedi_in.arr
+    np.testing.assert_allclose(
+        gdf["sedi_in"], arr_sedi_in[gdf["row"] - 1, gdf["col"] - 1], rtol=1e-6
+    )
+    assert gdf["sedi_in"].is_monotonic_decreasing
+
+    # the subcatchment of every pit can be delineated
+    postprocess_obj.identify_subcatchments("vct_routing_pits")
+    subcatchments = pits.vct_subcatchments.geodata
+    assert sorted(subcatchments["id"].astype(int).tolist()) == gdf["id"].tolist()
+    _assert_subcatchment_sediment_balance(
+        postprocess_obj, subcatchments, positive_sedi_out=False
+    )
+
+    # the plot title is only drawn when given
+    assert pits.plot().get_title() == ""
+    assert pits.vct_subcatchments.plot().get_title() == ""
+    title = "Routing pit subcatchments"
+    assert pits.vct_subcatchments.plot(title=title).get_title() == title
 
 
 def test_vct_routing_property(postprocess_obj):

@@ -81,6 +81,57 @@ def test_rastermemory():
         RasterMemory(arr, rp)
 
 
+@pytest.mark.parametrize(
+    "nodata, exclude_zero, expected",
+    [
+        (-9999, True, [(1, 2, 5.0), (2, 1, 1.5), (3, 3, 2.0)]),
+        (-9999, False, [(1, 2, 5.0), (1, 3, 0.0), (2, 1, 1.5), (3, 3, 2.0)]),
+        (np.nan, True, [(1, 2, 5.0), (2, 1, 1.5), (3, 3, 2.0)]),
+    ],
+)
+def test_to_points(nodata, exclude_zero, expected):
+    """Test the conversion of the valid raster pixels to points."""
+    resolution = 20
+    x_left, y_upper = 1000, 2060
+    rp = RasterProperties(
+        bounds=[x_left, y_upper - 3 * resolution, x_left + 4 * resolution, y_upper],
+        resolution=resolution,
+        nodata=nodata,
+        epsg=31370,
+    )
+    arr = np.array(
+        [
+            [nodata, 5.0, 0.0, np.nan],
+            [1.5, nodata, nodata, nodata],
+            [nodata, nodata, 2.0, nodata],
+        ]
+    )
+
+    gdf = RasterMemory(arr, rp).to_points(column="val", exclude_zero=exclude_zero)
+
+    assert gdf.columns.tolist() == ["val", "row", "col", "geometry"]
+    assert gdf.crs.to_epsg() == 31370
+    assert list(zip(gdf["row"], gdf["col"], gdf["val"])) == expected
+    # points are located at the pixel centres (1-based row and col)
+    np.testing.assert_allclose(gdf.geometry.x, x_left + (gdf["col"] - 0.5) * resolution)
+    np.testing.assert_allclose(
+        gdf.geometry.y, y_upper - (gdf["row"] - 0.5) * resolution
+    )
+
+
+def test_to_points_empty():
+    """Test the conversion of a raster without valid pixels to points."""
+    rp = RasterProperties(
+        bounds=[0, 0, 40, 40], resolution=20, nodata=-9999, epsg=31370
+    )
+    arr = np.array([[-9999.0, 0.0], [0.0, -9999.0]])
+
+    gdf = RasterMemory(arr, rp).to_points()
+
+    assert gdf.empty
+    assert gdf.columns.tolist() == ["value", "row", "col", "geometry"]
+
+
 def test_rasterfile():
     """Test functionalities of RasterFile class."""
 

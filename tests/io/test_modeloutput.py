@@ -1,10 +1,12 @@
 from pathlib import Path
 
+import geopandas as gpd
 import numpy as np
 import pandas as pd
 import pytest
 from pytest import approx
 
+from pywatemsedem.geo.utils import load_raster
 from pywatemsedem.io.modelinput import Modelinput
 from pywatemsedem.io.modeloutput import (
     Modeloutput,
@@ -12,6 +14,7 @@ from pywatemsedem.io.modeloutput import (
     check_segment_edges,
     compute_efficiency_buffers,
     identify_rank_sediment_loads,
+    map_rank_sediment_loads,
 )
 
 
@@ -340,4 +343,36 @@ def test_check_segment_edges():
     np.testing.assert_allclose(up_edges_adj["line_id"], up_edges_nan_exp["line_id"])
     np.testing.assert_allclose(
         up_edges_adj["upstream_line"], up_edges_nan_exp["upstream_line"]
+    )
+
+
+def test_map_rank_sediment_loads(tmp_path):
+    """Test map_rank_sediment_loads maps the ranked sediment loads to points."""
+    folder = Path(r"tests/io/data/modeloutput")
+    rst_sedi_export = folder / "SediExport_kg.rst"
+    rst_endpoints = folder / "sewer_in.rst"
+    vct_out = tmp_path / "rank.shp"
+
+    map_rank_sediment_loads(
+        rst_sedi_export, 20, 31370, vct_out=vct_out, rst_endpoints=rst_endpoints
+    )
+
+    gdf = gpd.read_file(vct_out).sort_values("rank")
+    df_export, _ = identify_rank_sediment_loads(
+        rst_sedi_export, 20, tmp_path / "rank.rst", rst_endpoints=rst_endpoints
+    )
+    df_export = df_export[df_export["class"] != -9999].sort_values("rank")
+
+    assert gdf.crs.to_epsg() == 31370
+    assert gdf["rank"].tolist() == df_export["rank"].tolist() == [1, 2, 3]
+    np.testing.assert_allclose(gdf["sedi_expor"], df_export["sedi_export"])
+    # every point lies at the centre of the ranked pixel (1-based row and col)
+    _, profile = load_raster(rst_sedi_export)
+    resolution = profile["transform"].a
+    x_left, y_upper = profile["transform"].c, profile["transform"].f
+    np.testing.assert_allclose(
+        gdf.geometry.x, x_left + (df_export["col"].to_numpy() - 0.5) * resolution
+    )
+    np.testing.assert_allclose(
+        gdf.geometry.y, y_upper - (df_export["row"].to_numpy() - 0.5) * resolution
     )

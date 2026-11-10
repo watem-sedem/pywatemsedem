@@ -14,6 +14,7 @@ from shapely.geometry import LineString
 
 from pywatemsedem.geo.factory import Factory
 from pywatemsedem.geo.rasterproperties import RasterProperties
+from pywatemsedem.geo.rasters import RasterMemory
 from pywatemsedem.geo.utils import (
     check_raster_properties_raster_with_template,
     clean_up_tempfiles,
@@ -25,7 +26,6 @@ from pywatemsedem.geo.utils import (
     raster_array_to_pandas_dataframe,
     raster_dataframe_to_arr,
     raster_to_polygon,
-    rst_to_vct_points,
     write_arr_as_rst,
 )
 from pywatemsedem.io.ini import get_item_from_ini
@@ -2438,15 +2438,17 @@ def map_rank_sediment_loads(
     df_sedi_export, threshold = identify_rank_sediment_loads(
         rst_sedi_export, threshold, rst_out, rst_endpoints
     )
-    rst_to_vct_points(rst_out, vct_out)
-    gdf_out = gpd.read_file(vct_out)
-    gdf_out["rank"] = gdf_out[gdf_out.columns[0]]
+    arr_rank, profile_rank = load_raster(rst_out)
+    rp_rank = RasterProperties.from_rasterio(profile_rank, epsg=epsg)
+    gdf_out = RasterMemory(arr_rank, rp_rank).to_points(
+        column="rank", exclude_zero=False
+    )
+    gdf_out = gdf_out.drop(columns=["row", "col"])
     gdf_out = gdf_out.merge(df_sedi_export, on="rank")
     if unit == "ton":
         gdf_out["sedi_export"] = gdf_out["sedi_export"] / 1000
 
     gdf_out = gdf_out.dropna()
-    gdf_out = gdf_out.set_crs(epsg=epsg)
     gdf_out.to_file(vct_out)
     clean_up_tempfiles(Path(rst_out), "rst")
 
