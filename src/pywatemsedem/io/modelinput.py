@@ -26,6 +26,7 @@ from pywatemsedem.io.valid import (
     valid_non_nan,
     valid_values,
 )
+from pywatemsedem.templates import InputFileName
 
 IMPLEMENTED_RASTER_TYPES = [np.int16, np.int32, np.int64, np.float32, np.float64]
 COLORMAP = "cividis"
@@ -68,6 +69,8 @@ class Modelinput(Factory):
         River routing raster.
     sewers : pathlib.Path or str
         Sewers raster.
+    sewers_id : pathlib.Path or str
+        Sewers id raster (type of endpoint per sewer pixel).
     upstream_segments : pathlib.Path or str
         Upstream segments table.
     adjacent_segments : pathlib.Path or str
@@ -137,6 +140,7 @@ class Modelinput(Factory):
         self._riversegments = None
         self._riverrouting = None
         self._sewers = None
+        self._sewers_id = None
         self._upstream_segments = None
         self._adjacent_segments = None
 
@@ -1008,6 +1012,83 @@ class Modelinput(Factory):
 
         self._sewers.plot = plot
         self._sewers.file_path = raster
+
+    @property
+    def sewers_id(self):
+        """Return the sewers id raster, None if it does not exist.
+
+        The sewers id raster holds for every endpoint pixel (see
+        :attr:`sewers`) the type of endpoint, as defined by the user in the
+        ``type_id`` column of the endpoints vector of the scenario (see
+        :attr:`pywatemsedem.scenario.Scenario.vct_endpoints`, e.g. 1: sewers,
+        2: ditches), and zero elsewhere. It is not a WaTEM/SEDEM input file:
+        pywatemsedem writes it next to the sewers raster in the model input
+        folder (``sewers_id.rst``, see
+        :class:`pywatemsedem.templates.InputFileName`). If the file does not
+        exist, e.g. as the model input was not prepared with pywatemsedem or
+        has no endpoints, None is returned.
+        """
+        if self._sewers_id is None:
+            raster = self.modelinputfolder / InputFileName().endpoints_id_file
+            if not raster.exists():
+                return None
+            self.sewers_id = raster
+        return self._sewers_id
+
+    @sewers_id.setter
+    def sewers_id(self, raster):
+        """Set the sewers id raster.
+
+        Parameters
+        ----------
+        raster: pathlib.Path | str
+        """
+        self._sewers_id = self.raster_factory(raster, flag_mask=False)
+
+        # checks: a non-negative integer type id per pixel
+        arr = self.sewers_id.arr
+        valid_non_nan(arr)
+        valid = arr != self.rp.nodata
+        if np.any(arr[valid] < 0) or np.any(arr[valid] != np.round(arr[valid])):
+            msg = "The sewers id raster should hold non-negative integer type ids."
+            raise ValueError(msg)
+        check_raster_properties_raster_with_template(self.rp, raster, epsg=self.rp.epsg)
+
+        def plot(fig=None, ax=None, title=None, *args, **kwargs):
+            """Plot the sewers id raster.
+
+            Parameters
+            ----------
+            fig: matplotlib.figure.Figure, default = None
+                if not given, defaults to generating new figure
+            ax: matplotlib.pyplot.axis, default = None
+                if not given, defaults to generating new axis
+            title: str, default = None
+                Plot title, no title if not given.
+
+            Returns
+            -------
+            fig: matplotlib.figure.Figure
+
+            ax: matplotlib.axes.Axes
+            """
+            fig, ax = axes_creator(fig, ax)
+            arr = mask_array_with_val(self.sewers_id.arr, self.mask.arr, self._nodata)
+            type_ids = np.unique(arr.compressed())
+            labels = [
+                "no endpoint" if type_id == 0 else f"type {int(type_id)}"
+                for type_id in type_ids
+            ]
+            fig, ax = plot_discrete_raster(
+                fig, ax, arr, self.rp.bounds, labels, "tab10", *args, **kwargs
+            )
+            if title is not None:
+                ax.set_title(title)
+            ax.set_facecolor("lightgray")
+            return fig, ax
+
+        self._sewers_id.plot = plot
+        self._sewers_id.file_path = raster
 
     @property
     def upstream_segments(self):

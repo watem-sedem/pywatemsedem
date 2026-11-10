@@ -1086,6 +1086,11 @@ class PostProcess(Factory):
     def make_sewer_in_vct(self):
         """Make a sewer_in vector file from the raster.
 
+        If the model input holds a sewers id raster
+        (``self.modelinput.sewers_id``), every point gets the endpoint type of
+        its pixel (``type_id``, e.g. 1: sewers, 2: ditches), so the sewer
+        inflow can be split per endpoint type.
+
         Returns
         -------
         file_path: pathlib.Path
@@ -1096,7 +1101,11 @@ class PostProcess(Factory):
             / f"{self.modeloutput.sewer_in.file_path.stem}.shp"
         )
         _convert_rst_sinks_to_vct(
-            self.modeloutput.sewer_in, vct_out, "sewer", self.epsg
+            self.modeloutput.sewer_in,
+            vct_out,
+            "sewer",
+            self.epsg,
+            type_ids=self.modelinput.sewers_id,
         )
         return vct_out
 
@@ -4072,41 +4081,7 @@ class PostProcess(Factory):
     # (directly or indirectly) by postprocess.ipynb. These are reserved for
     # future workflow extensions or advanced use cases.
     #
-    # - split_sewerin
     # - intersect_sedi_outparcels_with_subcatchments
-
-    def split_sewerin(self, scenario_label):
-        """Split the sewerin raster with the sewer_id raster.
-
-        See :func:`pywatemsedem.postprocess.split_endpoints_in_raster`
-
-        Parameters
-        ----------
-        scenario_label : int or str
-            Scenario label (used for output file naming).
-
-        Returns
-        -------
-        tuple
-            ``(rst_sewers, rst_ditches)`` file paths.
-        """
-
-        rst_sewers = (
-            Path(self.postprocessing_folder)
-            / f"endpoints_in_sewers_s{scenario_label}.rst"
-        )
-        rst_ditches = (
-            Path(self.postprocessing_folder)
-            / f"endpoints_in_ditches_s{scenario_label}.rst"
-        )
-
-        split_endpoints_in_raster(
-            self.files["rst_endpoints_id"],
-            self.files["rst_endpoints"],
-            rst_sewers,
-            rst_ditches,
-        )
-        return rst_sewers, rst_ditches
 
     def intersect_sedi_outparcels_with_subcatchments(
         self, rst_subcatchment_sinks, df_sedi_out_parcel
@@ -4216,15 +4191,16 @@ def _replace_infinite_values(gdf, column):
     return gdf
 
 
-def _convert_rst_sinks_to_vct(raster, vct_out, kind, epsg="EPSG:31370"):
+def _convert_rst_sinks_to_vct(raster, vct_out, kind, epsg="EPSG:31370", type_ids=None):
     """Convert a sinks raster to a point vector file.
 
     A sinks raster is defined as a raster holding captured sediment loads in kg
     (i.e. ``sewer_in``, ``sedi_export``). Every pixel with a load of at least
     0.001 ton becomes a point (see
     :func:`pywatemsedem.geo.rasters.AbstractRaster.to_points`), holding the
-    load in ton (``sediment``), the kind of sink (``type``) and the cumulative
-    load (``cumsum``, ton) and percentage (``cumperc``) from the highest to the
+    load in ton (``sediment``), the kind of sink (``type``), the type id of the
+    pixel (``type_id``, only if ``type_ids`` is given) and the cumulative load
+    (``cumsum``, ton) and percentage (``cumperc``) from the highest to the
     lowest load.
 
     Parameters
@@ -4237,13 +4213,20 @@ def _convert_rst_sinks_to_vct(raster, vct_out, kind, epsg="EPSG:31370"):
         'sewer' or 'river'
     epsg: str or int, default "EPSG:31370"
         EPSG code for the output vector CRS.
+    type_ids: pywatemsedem.geo.rasters.AbstractRaster, optional
+        Raster factory object holding a type id per pixel (e.g.
+        ``Modelinput.sewers_id``), added as ``type_id`` column.
     """
     if kind not in ["river", "sewer"]:
         raise KeyError(f"{kind} of sink not in known.")
 
-    gdf_out = raster.to_points(column="sediment").drop(columns=["row", "col"])
+    gdf_out = raster.to_points(column="sediment")
     gdf_out = gdf_out.set_crs(epsg, allow_override=True)
     gdf_out["type"] = kind
+    if type_ids is not None:
+        type_id = np.asarray(type_ids.arr)[gdf_out["row"] - 1, gdf_out["col"] - 1]
+        gdf_out["type_id"] = type_id.astype(np.int64)
+    gdf_out = gdf_out.drop(columns=["row", "col"])
     # convert from kg to ton
     gdf_out["sediment"] = np.round(gdf_out["sediment"].astype(np.float64) / 1000, 3)
     # Drop very small sink loads that round to near-zero ton values.
@@ -4333,69 +4316,8 @@ def _priority_valid_mask(arr_sedi_out, nodata):
 # (directly or indirectly) by postprocess.ipynb. These are reserved for
 # future workflow extensions or advanced use cases.
 #
-# - split_endpoints_in_raster
 # - get_stats_ktc
 # - get_stats_cfactor
-
-
-def split_endpoints_in_raster(
-    rst_endpoints_id, rst_endpoints_in, rst_id1, rst_id2, ton=False
-):
-    """Split the endpoints raster (sewer_in WaTEM/SEDEM definition) file for each
-    endpoints id present in the endpoints_id raster.
-
-    The endpoints are split according to 1: the sewers and 2: the ditches.
-
-    Parameters
-    ----------
-    rst_endpoints_id: str or pathlib.Path
-        File path of sewer_id raster. This raster holds the values 1 and 2
-    rst_endpoints_in: str or pathlib.Path
-        File path of sewer_in raster. This raster holds the sediment transport values
-        for every pixel defined with a 1 or 2.
-    rst_id1: str of pathlib.Path
-        File path of output raster with id equal to one.
-    rst_id2: str of pathlib.Path
-        File path of output raster with id equal to two.
-    ton: bool, default False
-        Convert to ton (True)
-
-    Returns
-    -------
-    sum_id1: float
-        Total sediment load in id1
-    sum_id2: float
-        Total sediment load in id2
-
-    Note
-    ----
-    Note that sewers in WaTEM/SEDEM are endpoints in pywatemsedem, such to make a
-    distinction between sewers and ditches in pywatemsedem.
-    """
-
-    # load sewer id's and sewer in (kg per pixel)
-    arr_sewer_id, profile = load_raster(rst_endpoints_id)
-    arr_sewer_in, _ = load_raster(rst_endpoints_in)
-
-    # sewers
-    arr = np.where(arr_sewer_id == 1, arr_sewer_in, float(profile["nodata"])).astype(
-        np.float32
-    )
-    if ton:
-        arr[arr != profile["nodata"]] = arr[arr != profile["nodata"]] / 1000
-    write_arr_as_rst(arr, rst_id1, "float32", profile)
-    sum_id1 = np.sum(arr[arr != profile["nodata"]])
-
-    # ditches
-    arr = np.where(arr_sewer_id == 2, arr_sewer_in, float(profile["nodata"])).astype(
-        np.float32
-    )
-    if ton:
-        arr[arr != profile["nodata"]] = arr[arr != profile["nodata"]] / 1000
-    write_arr_as_rst(arr, rst_id2, "float32", profile)
-    sum_id2 = np.sum(arr[arr != profile["nodata"]])
-
-    return sum_id1, sum_id2
 
 
 def get_stats_ktc(rst_ktc, rst_prckrt):

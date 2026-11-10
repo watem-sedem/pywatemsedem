@@ -12,6 +12,7 @@ import pytest
 from conftest import folder_core, ini_file, postprocess, scenario_data
 
 from pywatemsedem.geo.utils import load_raster
+from pywatemsedem.io.modelinput import Modelinput
 from pywatemsedem.postprocess import PostProcess, compute_netto_erosion_parcels
 
 
@@ -590,6 +591,34 @@ def test_vct_sewer_in_property(postprocess_obj):
         "sewer",
     )
 
+    # every point holds the endpoint type of its pixel (sewers_id raster)
+    gdf = sewer_in.geodata
+    x_left, _, _, y_upper = postprocess_obj.rp.bounds
+    resolution = postprocess_obj.rp.resolution
+    rows = ((y_upper - gdf.geometry.y) // resolution).astype(int)
+    cols = ((gdf.geometry.x - x_left) // resolution).astype(int)
+    arr_sewers_id = postprocess_obj.modelinput.sewers_id.arr
+    np.testing.assert_array_equal(gdf["type_id"], arr_sewers_id[rows, cols])
+    assert set(gdf["type_id"]) == {1, 2}
+
+    # the sediment per endpoint type is the sewer_in on the pixels of that type
+    arr_sewer_in = postprocess_obj.modeloutput.sewer_in.arr
+    sediment = gdf.groupby("type_id")["sediment"].sum()
+    for type_id in (1, 2):
+        expected = arr_sewer_in[arr_sewers_id == type_id].sum() / 1000
+        np.testing.assert_allclose(sediment[type_id], expected, atol=0.01)
+
+
+def test_vct_sewer_in_without_sewers_id(postprocess_obj, monkeypatch):
+    """Test vct_sewer_in has no type_id if the model input has no sewers id."""
+
+    monkeypatch.setattr(Modelinput, "sewers_id", property(lambda self: None))
+
+    gdf = postprocess_obj.vct_sewer_in.geodata
+
+    assert not gdf.empty
+    assert "type_id" not in gdf.columns
+
 
 def test_vct_sinks_property(postprocess_obj):
     """Test vct_sinks property access and merged sink consistency."""
@@ -618,6 +647,9 @@ def test_vct_sinks_property(postprocess_obj):
     )
     assert (gdf["sediment"] >= 0.001).all()
     assert set(gdf["type"].unique()) == {"river", "sewer"}
+    # only sewer sinks have an endpoint type
+    assert gdf.loc[gdf["type"] == "sewer", "type_id"].notna().all()
+    assert gdf.loc[gdf["type"] == "river", "type_id"].isna().all()
     assert gdf["sediment"].is_monotonic_decreasing
     np.testing.assert_allclose(
         gdf["cumsum"].to_numpy(), np.cumsum(gdf["sediment"].to_numpy())
