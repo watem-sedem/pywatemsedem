@@ -16,7 +16,6 @@ from pywatemsedem.geo.utils import (
     create_filename,
     load_raster,
     raster_array_to_pandas_dataframe,
-    raster_dataframe_to_arr,
     write_arr_as_rst,
 )
 from pywatemsedem.grasstrips import estimate_ste
@@ -121,6 +120,9 @@ class PostProcess(Factory):
         # Set rp AFTER super().__init__() since Factory.__init__ resets self._rp
         self.rp = self.modelinput.rp
 
+        # Set the model mask, required by the raster and vector factories
+        self.mask = self.modelinput.mask.file_path
+
     @property
     def epsg(self):
         """EPSG code (proxy to ``self.rp.epsg``)."""
@@ -167,8 +169,6 @@ class PostProcess(Factory):
             If ``True``, ensure an integer ``id`` column exists on the
             vector object.
         """
-        if self.mask is None:
-            self.mask = self.modelinput.mask.file_path
 
         if not isinstance(vector_input, (str, Path)):
             msg = f"'{field_name}' must be set with a path (str or pathlib.Path)."
@@ -372,8 +372,6 @@ class PostProcess(Factory):
         raster: pathlib.Path or str
             Path to an existing routing pits raster.
         """
-        if self.mask is None:
-            self.mask = self.modelinput.mask.file_path
         self._routing_pits = self.raster_factory(raster, flag_mask=False)
 
     def make_routing_pits(self):
@@ -1467,8 +1465,6 @@ class PostProcess(Factory):
             is loaded via :meth:`vector_factory` so the result exposes
             ``.file_path`` and ``.geodata``.
         """
-        if self.mask is None:
-            self.mask = self.modelinput.mask.file_path
 
         if not isinstance(vector_input, (str, Path)):
             msg = (
@@ -3458,8 +3454,6 @@ class PostProcess(Factory):
         If a source filename contains ``_kg`` it is replaced with ``_ton``;
         otherwise ``_ton`` is appended to the stem.
         """
-        if self.mask is None:
-            self.mask = self.modelinput.mask.file_path
 
         sources = {
             "sedi_out_ton": self.modeloutput.sedi_out,
@@ -3505,8 +3499,6 @@ class PostProcess(Factory):
         raster: pathlib.Path or str
             Path to an existing erosion raster.
         """
-        if self.mask is None:
-            self.mask = self.modelinput.mask.file_path
         self._erosion = self.raster_factory(raster, flag_mask=False)
 
     @property
@@ -3529,8 +3521,6 @@ class PostProcess(Factory):
         raster: pathlib.Path or str
             Path to an existing deposition raster.
         """
-        if self.mask is None:
-            self.mask = self.modelinput.mask.file_path
         self._deposition = self.raster_factory(raster, flag_mask=False)
 
     def split_watereros(self):
@@ -3583,8 +3573,6 @@ class PostProcess(Factory):
         raster: pathlib.Path or str
             Path to an existing merged sedi_out and cumulative raster.
         """
-        if self.mask is None:
-            self.mask = self.modelinput.mask.file_path
         self._sedi_out_cumulative = self.raster_factory(raster, flag_mask=False)
 
     def merge_sedi_out_cumulative(self, segments_to_retain=None):
@@ -3850,7 +3838,7 @@ class PostProcess(Factory):
             ]
         ]
 
-    def calculate_sediment_balance(self, elements, compute_priority=None):
+    def calculate_sediment_balance(self, elements, compute_priority=None, regions=None):
         """Compute the sediment balance per element.
 
         An element is a group of pixels with the same id. Only positive ids
@@ -3892,6 +3880,16 @@ class PostProcess(Factory):
             distribution ``cdf`` (%) are added. Only positive values
             contribute to ``cum_sum`` and ``cdf``, which are nan for the other
             elements. If not given, the elements are sorted on ``id``.
+        regions: AbstractRaster or AbstractVector, optional
+            Regions of interest to limit the sediment balance to, given as a
+            raster factory object holding the region id per pixel or a polygon
+            vector factory object with an ``id`` column (rasterized in the same
+            way as ``elements``). Only the elements with at least one pixel in
+            a region are kept, ``cum_sum`` and ``cdf`` are computed on these
+            elements only. An element in more than one region is assigned to
+            the region holding most of its pixels (the lowest region id if
+            equal). The sediment balance of an element is computed on all its
+            pixels, also the pixels outside the region.
 
         Returns
         -------
@@ -3899,6 +3897,8 @@ class PostProcess(Factory):
             One row per element, with the columns:
 
             - *id* (int): element id
+            - *region_id* (int): id of the region of the element, only if
+              ``regions`` is given
             - *npixels* (int): number of pixels of the element
             - *area* (float): area of the element (m²)
             - *sedi_in* (float): sediment flowing into the element, i.e.
@@ -3933,7 +3933,8 @@ class PostProcess(Factory):
         For a raster factory object, ``df_balance`` is stored as
         ``elements.df_sediment_balance``. For a vector factory object, the
         columns of ``df_balance`` are added to ``elements.geodata``, which is
-        written to ``elements.file_path``.
+        written to ``elements.file_path``. With ``regions``, the elements
+        outside the regions get no sediment balance (nan) in the geodata.
 
         Parcel ids in ``self.modelinput.compositelanduse`` are limited to the
         int16 maximum (32767). If this maximum is reached, parcel ids are
@@ -3942,6 +3943,11 @@ class PostProcess(Factory):
         """
         arr_ids, valid = self._element_ids(elements)
         df_balance = self._sediment_balance(arr_ids, valid)
+
+        if regions is not None:
+            df_balance = self._select_elements_in_regions(
+                df_balance, arr_ids, valid, regions
+            )
 
         if compute_priority is None:
             df_balance = df_balance.sort_values("id")
@@ -3966,10 +3972,61 @@ class PostProcess(Factory):
             elements,
             df_balance,
             "df_sediment_balance",
-            replace_columns={"cum_sum", "cdf"},
+            replace_columns={"cum_sum", "cdf", "region_id"},
         )
 
         return df_balance
+
+    def _select_elements_in_regions(self, df_balance, arr_ids, valid, regions):
+        """Select the elements in the regions and add their region id.
+
+        See :meth:`calculate_sediment_balance` for the definition of the
+        regions.
+
+        Parameters
+        ----------
+        df_balance: pandas.DataFrame
+            Sediment balance per element, with an ``id`` column.
+        arr_ids: numpy.ndarray
+            Element id per pixel (int64), zero for pixels outside an element.
+        valid: numpy.ndarray
+            Boolean array, True for pixels in an element.
+        regions: AbstractRaster or AbstractVector
+            Raster factory object holding the region id per pixel or polygon
+            vector factory object with an ``id`` column.
+
+        Returns
+        -------
+        pandas.DataFrame
+            ``df_balance`` limited to the elements in a region, with the
+            column ``region_id`` after ``id``.
+        """
+        try:
+            arr_regions, valid_regions = self._element_ids(regions)
+        except ValueError as e:
+            msg = f"Invalid regions: {e}".replace("elements", "regions")
+            raise ValueError(msg) from e
+        in_region = valid & valid_regions
+        df_pixels = pd.DataFrame(
+            {"id": arr_ids[in_region], "region_id": arr_regions[in_region]}
+        )
+        if df_pixels.empty:
+            msg = "No elements found in the regions."
+            raise ValueError(msg)
+        # the region holding most pixels of the element, the lowest region id
+        # if equal
+        df_region = (
+            df_pixels.groupby(["id", "region_id"])
+            .size()
+            .reset_index(name="npixels")
+            .sort_values(["id", "npixels", "region_id"], ascending=[True, False, True])
+            .drop_duplicates("id")[["id", "region_id"]]
+        )
+        df_balance = df_balance.merge(df_region, on="id", how="inner")
+        columns = df_balance.columns.tolist()
+        columns.remove("region_id")
+        columns.insert(columns.index("id") + 1, "region_id")
+        return df_balance[columns]
 
     def summarize_model_input(self, vct_parcels=None, vct_grass_strips=None):
         """Summarize the catchment and its landuse as used by the model.
@@ -4171,71 +4228,6 @@ class PostProcess(Factory):
             gdf = gdf.to_crs(epsg=int(self.epsg))
         gdf = gpd.clip(gdf, self.modelinput.vct_mask.geodata)
         return gdf[~gdf.is_empty & (gdf.area > 0)]
-
-    # ========================================================================
-    # TODO: PostProcess CLASS METHODS NOT YET USED BY postprocess.ipynb
-    # ========================================================================
-    # The following PostProcess class methods are implemented but not called
-    # (directly or indirectly) by postprocess.ipynb. These are reserved for
-    # future workflow extensions or advanced use cases.
-    #
-    # - intersect_sedi_outparcels_with_subcatchments
-
-    def intersect_sedi_outparcels_with_subcatchments(
-        self, rst_subcatchment_sinks, df_sedi_out_parcel
-    ):
-        """Find the intersection between the subcatchments of the sinks and the
-        parcels that lie within these subcatchments.
-
-        The sedi_out_parcel map is used to identify the sediment exported out
-        of a parcel.
-
-        Parameters
-        ----------
-        rst_subcatchment_sinks: str or pathlib.Path
-            File path of the subcatcmsinks raster
-        df_sedi_out_parcel: pandas.DataFrame
-            DataFrame of the sedi_out parcel map. This map holds
-            for every pixel the total amount of sediment
-            that is transported outside the parcel in which the parcel lies.
-        """
-        arr_subcatchments, profile = load_raster(rst_subcatchment_sinks)
-        df_subcatchments = raster_array_to_pandas_dataframe(arr_subcatchments, profile)
-
-        # remove pixels with value nodata and zero
-        cond = (df_subcatchments["val"] != profile["nodata"]) & (
-            df_subcatchments["val"] != 0
-        )
-        df_subcatchments = df_subcatchments[cond]
-        # merge with sedi_out defined per parcel
-        df_subcatchments = df_subcatchments.merge(
-            df_sedi_out_parcel[["col", "row", "lnduSource"]],
-            on=["col", "row"],
-            how="left",
-        )
-        # get ids of parcels (lndSource, not equal to none, np.nan)
-        cond = ~df_subcatchments["lnduSource"].isnull()
-        unique_ids = df_subcatchments.loc[cond, "lnduSource"].unique()
-
-        #  set pixels that have no parcel_id (lnduSource) within the
-        #  unique_ids list to nodata
-        cond = df_sedi_out_parcel["lnduSource"].isin(unique_ids)
-        df_sedi_out_parcel.loc[~cond, "SediOut"] = profile["nodata"]
-
-        # write to disk
-        self.postprocessing_folder / "SedoutSinks.tif"
-        profile["driver"] = "GTiff"
-
-        arr_sedi_out = raster_dataframe_to_arr(
-            df_sedi_out_parcel, profile, "SediOut", np.float32
-        )
-
-        write_arr_as_rst(
-            arr_sedi_out,
-            self.rst_sinks,
-            "float32",
-            profile,
-        )
 
 
 def _raster_values(arr, nodata):

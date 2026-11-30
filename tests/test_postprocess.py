@@ -189,6 +189,52 @@ def test_calculate_sediment_balance_parcels_landuse():
     np.testing.assert_allclose(df["gross_eros"], [10.0, 0.0])
 
 
+def test_calculate_sediment_balance_regions():
+    """Test limiting the sediment balance to regions of interest.
+
+    Element 1 (pixels 1-2) has one pixel in region 1 and one in region 2,
+    element 2 (pixel 3) has its pixel in region 2, element 3 (pixel 4) is not
+    in a region.
+    """
+    pp = _synthetic_postprocess()
+    elements = SimpleNamespace(arr=np.array([[1, 1, 2, 3]]))
+    df_all = pp.calculate_sediment_balance(elements)
+
+    regions = SimpleNamespace(arr=np.array([[1, 2, 2, 0]]))
+    df = pp.calculate_sediment_balance(
+        elements, compute_priority="sedi_out", regions=regions
+    )
+
+    # element 3 is dropped, element 1 is assigned to the lowest region id
+    assert df.columns[:2].tolist() == ["id", "region_id"]
+    assert df["id"].tolist() == [1, 2]
+    assert df["region_id"].tolist() == [1, 2]
+    # the sediment balance is computed on all pixels of the element
+    pd.testing.assert_frame_equal(
+        df.drop(columns=["region_id", "cum_sum", "cdf"]),
+        df_all[df_all["id"] != 3].reset_index(drop=True),
+    )
+    # the cumulative distribution only holds the elements in the regions
+    np.testing.assert_allclose(df["cdf"].iloc[-1], 100.0)
+
+    # region with most pixels of the element
+    elements = SimpleNamespace(arr=np.array([[1, 1, 1, 2]]))
+    regions = SimpleNamespace(arr=np.array([[1, 2, 2, 0]]))
+    df = pp.calculate_sediment_balance(elements, regions=regions)
+    assert df["id"].tolist() == [1]
+    assert df["region_id"].tolist() == [2]
+
+    with pytest.raises(ValueError, match=r"No regions \(positive ids\) found"):
+        pp.calculate_sediment_balance(
+            elements, regions=SimpleNamespace(arr=np.array([[0, 0, 0, 0]]))
+        )
+    with pytest.raises(ValueError, match="No elements found in the regions"):
+        pp.calculate_sediment_balance(
+            SimpleNamespace(arr=np.array([[1, 1, 0, 0]])),
+            regions=SimpleNamespace(arr=np.array([[0, 0, 1, 1]])),
+        )
+
+
 def test_calculate_sediment_balance_parcel_id_recycling():
     """Test the warning if the maximum parcel id (int16) is reached in the
     composite landuse raster."""
