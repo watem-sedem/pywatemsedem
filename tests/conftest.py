@@ -119,18 +119,10 @@ class postprocess:
     rst_sewer_in = folder_postprocess / "sewer_in.rst"
 
     ## Postprocess
-    ### netto erosion
-    txt_average_netto_erosion = folder_postprocess / "average_netto_erosion.txt"
-    txt_std_dev_netto_erosion = folder_postprocess / "std_dev_netto_erosion.txt"
-    txt_sum_netto_erosion = folder_postprocess / "sum_netto_erosion.txt"
-    txt_area_parcel = folder_postprocess / "area_parcel.txt"
-
     ### grass strips
     txt_grass_strips_efficiency = folder_postprocess / "grass_strips_effiency.csv"
 
     ## Extra data
-    rst_rasterized_prc_shp = folder_postprocess / "percelen.tif"
-
     ### Grass strips id
     rst_grass_strips_id = folder_postprocess / "grasstrips_id.tif"
 

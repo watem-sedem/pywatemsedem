@@ -9,55 +9,11 @@ import geopandas as gpd
 import numpy as np
 import pandas as pd
 import pytest
-from conftest import folder_core, ini_file, postprocess, scenario_data
+from conftest import folder_core, ini_file, scenario_data
 
 from pywatemsedem.geo.utils import load_raster
 from pywatemsedem.io.modelinput import Modelinput
-from pywatemsedem.postprocess import PostProcess, compute_netto_erosion_parcels
-
-
-def test_compute_netto_erosion_parcels():
-    """Test function for computing netto erosion for individual parcels. It
-    used two parcels rasters, one with a int16 codation (limited number of
-    parcels) and one with a float64. The assert will test whether the sum, average
-    and standard deviation on the netto erosion per parcel is equal for all parcels
-    in the input data."""
-
-    # script
-    df_output, _ = compute_netto_erosion_parcels(
-        postprocess.rst_compositelanduse,
-        postprocess.rst_watereros_kg,
-        postprocess.rst_rasterized_prc_shp,
-        flag_write=True,
-    )
-    file_name = "average_netto_erosion"
-    np.testing.assert_allclose(
-        df_output[file_name],
-        np.loadtxt(postprocess.txt_average_netto_erosion),
-        atol=1e-2,
-        rtol=1e-02,
-    )
-    file_name = "std_dev_netto_erosion"
-    np.testing.assert_allclose(
-        df_output[file_name],
-        np.loadtxt(postprocess.txt_std_dev_netto_erosion),
-        atol=1e-2,
-        rtol=1e-02,
-    )
-    file_name = "sum_netto_erosion"
-    np.testing.assert_allclose(
-        df_output[file_name],
-        np.loadtxt(postprocess.txt_sum_netto_erosion),
-        atol=1e-2,
-        rtol=1e-02,
-    )
-    file_name = "area_parcel"
-    np.testing.assert_allclose(
-        df_output[file_name],
-        np.loadtxt(postprocess.txt_area_parcel),
-        atol=1e-2,
-        rtol=1e-02,
-    )
+from pywatemsedem.postprocess import PostProcess
 
 
 def _synthetic_postprocess():
@@ -206,6 +162,31 @@ def test_calculate_sediment_balance_grass_strips_landuse():
     np.testing.assert_allclose(df["sedi_out"], [10.0, 0.0])
     np.testing.assert_allclose(df["sewer_in"], [0.0, 0.0])
     np.testing.assert_allclose(df["sedi_exp"], [0.0, 22.0])
+
+
+def test_calculate_sediment_balance_parcels_landuse():
+    """Test that river, infrastructure, water and grass strip pixels (landuse
+    -1, -2, -5, -6) do not belong to a parcel.
+
+    Pixel 2 is infrastructure (-2) and pixel 4 is river (-1) in the model.
+    """
+    pp = _synthetic_postprocess()
+    compositelanduse = SimpleNamespace(arr=np.array([[5, -2, -3, -1]]))
+    pp.modelinput = SimpleNamespace(compositelanduse=compositelanduse)
+    parcels = SimpleNamespace(arr=np.array([[1, 1, 2, 2]]))
+
+    pp._vct_parcels = parcels
+    df = pp.calculate_sediment_balance(parcels)
+
+    assert df["id"].tolist() == [1, 2]
+    assert df["npixels"].tolist() == [1, 1]
+    # parcel 1: the 10 kg from pixel 1 to pixel 2 leaves the parcel
+    # parcel 2: receives 15 kg from pixel 2 and routes 12 kg to the river
+    np.testing.assert_allclose(df["sedi_in"], [0.0, 15.0])
+    np.testing.assert_allclose(df["sedi_out"], [10.0, 12.0])
+    np.testing.assert_allclose(df["sewer_in"], [0.0, 0.0])
+    np.testing.assert_allclose(df["sedi_exp"], [0.0, 0.0])
+    np.testing.assert_allclose(df["gross_eros"], [10.0, 0.0])
 
 
 def test_calculate_sediment_balance_parcel_id_recycling():
@@ -847,6 +828,32 @@ def test_calculate_sediment_balance_vector_landuse(postprocess_obj):
     # grass strip, pixels with another landuse do not belong to a grass strip
     arr_landuse = postprocess_obj.modelinput.compositelanduse.arr
     assert df["npixels"].sum() == (arr_landuse == -6).sum()
+    _assert_sediment_balance_closes(df)
+
+
+def test_calculate_sediment_balance_vector_parcels_landuse(postprocess_obj):
+    """Test that the parcels hold no river, infrastructure, water or grass strip
+    pixels of the model."""
+    postprocess_obj.vct_parcels = _copy_shapefile(
+        scenario_data.parcels, postprocess_obj.postprocessing_folder
+    )
+    vct_parcels = postprocess_obj.vct_parcels
+    arr_ids, valid = postprocess_obj._element_ids(vct_parcels)
+
+    arr_landuse = postprocess_obj.modelinput.compositelanduse.arr
+    assert not np.isin(arr_landuse[valid], [-1, -2, -5, -6]).any()
+    # without the landuse restriction, these pixels are touched by a parcel
+    arr_ids_all = vct_parcels.rasterize(
+        postprocess_obj.modelinput.mask.file_path,
+        postprocess_obj.epsg,
+        col="id",
+        dtype_raster="integer",
+        gdal=False,
+    )
+    assert np.isin(arr_landuse[arr_ids_all > 0], [-1, -2, -5, -6]).any()
+
+    df = postprocess_obj.calculate_sediment_balance(vct_parcels)
+    assert df["npixels"].sum() == valid.sum()
     _assert_sediment_balance_closes(df)
 
 

@@ -95,6 +95,7 @@ class PostProcess(Factory):
         self._sedi_out_cumulative = None
         self._subcatchment_cache = {}
         self._vct_grass_strips = None
+        self._vct_parcels = None
         self._vct_poi = None
         self._vct_buffers = None
         self._vct_priority_subcatchments = None
@@ -1227,6 +1228,36 @@ class PostProcess(Factory):
                 gdf_grass = gdf_grass.drop(columns=["id"])
             gdf_grass = gdf_grass.rename(columns={"NR": "id"})
             self._vct_grass_strips.geodata = gdf_grass
+
+    @property
+    def vct_parcels(self):
+        """Return the parcels vector object."""
+        return self._vct_parcels
+
+    @vct_parcels.setter
+    def vct_parcels(self, vector_input):
+        """Set the parcels vector object from a file path.
+
+        Parameters
+        ----------
+        vector_input: pathlib.Path or str
+            Path to an existing parcels vector shapefile. The file is loaded
+            via :meth:`vector_factory` so the result exposes ``.file_path``
+            and ``.geodata``. A ``NR`` column is used as ``id`` column.
+        """
+        self._set_vector_from_input(
+            vector_input,
+            "_vct_parcels",
+            "Polygon",
+            "vct_parcels",
+        )
+
+        gdf_parcels = self._vct_parcels.geodata.copy()
+        if "NR" in gdf_parcels.columns:
+            if "id" in gdf_parcels.columns:
+                gdf_parcels = gdf_parcels.drop(columns=["id"])
+            gdf_parcels = gdf_parcels.rename(columns={"NR": "id"})
+            self._vct_parcels.geodata = gdf_parcels
 
     def add_poi(
         self,
@@ -3667,6 +3698,11 @@ class PostProcess(Factory):
             # only the pixels that are grass strip in the model
             arr_landuse = np.asarray(self.modelinput.compositelanduse.arr)
             valid &= arr_landuse == -6
+        if elements is getattr(self, "_vct_parcels", None):
+            # not the pixels where the model gives priority to river (-1),
+            # infrastructure (-2), water (-5) or grass strips (-6)
+            arr_landuse = np.asarray(self.modelinput.compositelanduse.arr)
+            valid &= ~np.isin(arr_landuse, [-1, -2, -5, -6])
         if not np.any(valid):
             msg = "No elements (positive ids) found."
             raise ValueError(msg)
@@ -3844,7 +3880,11 @@ class PostProcess(Factory):
             ``self.modelinput.compositelanduse`` (value -6) are part of a grass
             strip, i.e. not the pixels where the model gives priority to
             another landuse (e.g. infrastructure or river). Grass strips
-            without such pixels get no sediment balance (nan).
+            without such pixels get no sediment balance (nan). For
+            ``self.vct_parcels``, the pixels that are river (-1),
+            infrastructure (-2), water (-5) or grass strip (-6) in
+            ``self.modelinput.compositelanduse`` are not part of a parcel.
+            Parcels without other pixels get no sediment balance (nan).
         compute_priority: str, optional
             Sediment balance variable to prioritize the elements on, sorted
             from highest to lowest (e.g. ``"deposition"`` or ``"eSTE"``), and
@@ -4365,280 +4405,3 @@ def _priority_valid_mask(arr_sedi_out, nodata):
         Boolean mask of valid (non-nodata) cells.
     """
     return ~np.isnan(arr_sedi_out) if pd.isna(nodata) else arr_sedi_out != nodata
-
-
-def compute_netto_erosion_parcels(
-    rst_prckrt,
-    rst_watereros,
-    rst_parcels_ids,
-    resolution=20,
-    fmap="results",
-    flag_write=False,
-    flag_join_vct_parcels=True,
-):
-    """Calculates the netto erosion for every parcel.
-
-    Computes the netto erosion for every parcel by identifying the pixels
-    netto erosion in a parcel and summing up these values. Netto erosion
-    values are defined in the watereros raster, in which netto erosion is
-    defined as a negative number, and netto deposition is defined as a
-    positive number. Only negative numbers are considered for the
-    computation of netto erosion.
-
-    Parameters
-    ----------
-    rst_prckrt: string or pathlib.Path
-        File path of the WaTEM/SEDEM modelinput perceelskaart, note that the
-        parcels_ids are limited by int16 (for WaTEM/SEDEM Pascal)
-    rst_watereros: string or pathlib.Path
-        File path of the WaTEM/SEDEM modelouput watereros map
-    rst_parcels_ids: string or pathlib.Path
-        File path of the rasterfile holding the parcels_ids, not limited by
-        int16
-    resolution: int, default 20
-    fmap: str, optional, default 'results'
-        Output map
-    flag_write: bool, default False
-        Flag to indicate whether results should be written to disk
-    flag_join_vct_parcels: bool, default True
-        Join the results to the parcel shapefile.
-
-    Returns
-    -------
-    df_netto_erosion: pandas.DataFrame
-        DataFrame holding statistics for every parcel with the columns:
-
-        - *sum_netto_erosion* (float): total netto erosion (ton/pixel/year)
-        - *average_netto_erosion* (float): mean netto erosion (ton/ha/year)
-        - *std_dev_netto_erosion* (float): standard deviation netto erosion
-          (kg/pixel/year)
-        - *arr_parcel* (float): area of parcel (ha)
-
-    Note
-    ----
-    1. Two rasters of the WaTEM/SEDEM perceelskaart are feeded to this function. The
-    first one is a int16, the other is float64. The float64 parcel id's are
-    used over the int16, because they go higher in maximum value. This is
-    relevant for doing the analysis on large catchments.
-
-    2. For details on the computation of netto erosion per parcel, see
-    :func:`pywatemsedem.postprocess.compute_netto_ero_prckrt`
-    """
-
-    # make output dir
-    fmap = Path(fmap)
-    fmap.mkdir(parents=True, exist_ok=True)
-
-    # load data
-    arr_prckrt, profile = load_raster(rst_prckrt)
-    arr_parcels_ids, _ = load_raster(rst_parcels_ids)
-    arr_watereros, _ = load_raster(rst_watereros)
-
-    # compute netto erosion arr with statistics per parcel
-    dict_netto_ero = compute_netto_ero_prckrt(
-        arr_prckrt, arr_watereros, arr_parcels_ids, resolution
-    )
-
-    # transform to dataframe and write to disk
-    df_netto_erosion = transform_dict_netto_erosion_to_df(dict_netto_ero)
-
-    if flag_join_vct_parcels:
-        rst_parcels_ids = Path(rst_parcels_ids)
-        vct_prcln = rst_parcels_ids.parents[0] / (str(rst_parcels_ids.stem) + ".shp")
-        gdf_prcln = gpd.read_file(vct_prcln)
-        gdf_prcln = gdf_prcln.merge(
-            df_netto_erosion, left_on="NR", right_on="prc_id", how="left"
-        )
-    else:
-        gdf_prcln = None
-    if flag_write:
-        txt_out = fmap / ("netto_erosion.csv")
-        df_netto_erosion.to_csv(txt_out)
-        if flag_join_vct_parcels:
-            vct_out = fmap / "netto_erosion_parcels.shp"
-            gdf_prcln.to_file(vct_out, spatial_index="YES")
-
-    return df_netto_erosion, gdf_prcln
-
-
-def compute_netto_ero_prckrt(arr_prckrt, arr_watereros, arr_parcels_ids, resolution):
-    """Calculates the netto erosion for every parcel.
-
-    Compute the netto erosion for all parcels defined in the parcel raster.
-
-        - Set all pixels where sedimentation (arr_watereros>0) in arr_prckrt
-          occurs to zero.
-        - Identify all pixels in arr_prckrt with the same parcel id.
-        - Compute the sum, mean and standerd deviation of the netto erosion is
-          computed for all selected pixels (only where erosion occurs) in the
-          considered parcel.
-
-    Parameters
-    ----------
-    arr_prckrt: numpy.ndarray
-        WaTEM/SEDEM modelinput perceelskaart
-    arr_watereros: numpy.ndarray
-        WaTEM/SEDEM modelouput watereros map
-    arr_parcels_ids: numpy.ndarray
-        Array of raster format of parcels shapefile
-    resolution: int
-        Raster resolution
-
-    Returns
-    -------
-    dict_netto_ero: dict
-        {key:value} = {parcel_id:lst_statistics}
-
-        - parcel id: int
-        - lst_statistics: list containing of the following elements:
-
-            - *total_netto_erosion* (float): total netto erosion (
-              ton/pixel/year)
-            - *mean_netto_erosion* (float): mean netto erosion (ton/ha/year)
-            - *std_dev_netto_erosion* (float): standard deviation netto
-              erosion (kg/pixel/year)
-            - *arr_parcel* (float): area of parcel (ha)
-
-    Note
-    ----
-
-    1. The watereros raster defines netto erosion and deposition. There are two cases
-       that exist:
-
-        - The total available sediment :math:`S_A` is smaller (or equal)
-          than the transport capacity :math:`TC`. In this case **netto erosion** will
-          occur at the rate of the mean annual soil rate (computed by RUSLE).
-        - The available sediment :math:`S_A` is larger than the transport capacity
-          :math:`TC`. If
-          the incoming sediment :math:`S_i` is higher than :math:`TC` than
-          **netto deposition** will
-          occur :math:`S_i-TC`. If the :math:`S_i` is lower than :math:`TC` than
-          **netto erosion** will occur at :math:`TC-S_i`
-
-    2. The id's of the percelen raster is used to loop, and not the id's in the
-    WaTEM/SEDEM perceelskaart. This format is used, as the end product should make
-    statements on the level of parcels raster and not the 'WaTEM/SEDEM
-    perceelskaart' (the parcels raster differs from the WaTEM/SEDEM perceelskaart,
-    in the way it only contains information of parcels, and not other land
-    covers).
-    """
-    prc_ids = np.unique(arr_parcels_ids)
-    dict_netto_ero = {}
-
-    condition_1 = np.ones(arr_prckrt.shape, dtype=bool)
-    for i in [-6, -5, -2, -1]:
-        condition_1 = np.where(arr_prckrt == i, False, condition_1)
-
-    for prc_id in prc_ids:
-        if prc_id != 0:
-            # extract all forest, agriculture and grass land pixels
-            condition = np.logical_and(arr_parcels_ids == prc_id, condition_1)
-
-            arr_netto_ero_parcel = arr_watereros[condition]
-            arr_netto_ero_parcel = np.where(
-                arr_netto_ero_parcel < 0, arr_netto_ero_parcel, 0
-            )
-            if len(arr_netto_ero_parcel) > 0:
-                dict_netto_ero[prc_id] = compute_netto_ero_parcel(
-                    arr_netto_ero_parcel, resolution
-                )
-    return dict_netto_ero
-
-
-def compute_netto_ero_parcel(arr_netto_erosion_parcel, resolution):
-    """Compute netto erosion for one parcel.
-
-    Compute the netto erosion for one parcel (only zero or non negative
-    values). Negative values imply that no erosion or net deposition occurs.
-
-    Parameters
-    ----------
-    arr_netto_erosion_parcel: numpy.ndarray
-        Numpy array with netto erosion values (<=0) for pixels of one parcel
-    resolution: int
-
-    Returns
-    -------
-    list
-        List with total, mean, std dev netto erosion for array, and area of
-        the array
-
-    Note
-    ----
-
-    1. The formula for the netto erosion per parcel (:math:`NE_{parcel}`) is
-    the following
-
-    .. math::
-
-        NE_{parcel} = (1/n) sum_i^n (NE_i)/res^2
-
-    with:
-        - :math:`NE_i`: netto erosion for pixel :math:`i` (:math:`n` pixels in
-          parcel) (ton/year). This netto erosion is derived from the watereros
-          raster, in which positive values (deposition) are set to zero.
-        - :math:`res`: model resulution (m).
-
-    2. The array arr_netto_erosion_parcel can only contain non-positive
-    numbers, as it only takes into account netto erosion.
-    """
-    if np.sum(arr_netto_erosion_parcel > 0) > 0:
-        msg = (
-            "Netto erosion parcels array contains positive values, this is"
-            "not possible. Please redefine the netto erosion parcels array."
-        )
-        raise ValueError(msg)
-
-    # kg/cell/year to ton/cell/year
-    total_netto_erosion = np.sum(arr_netto_erosion_parcel) / 1000.0
-    # kg/cel/year to ton/ha/year
-    mean_netto_erosion = (
-        np.mean(arr_netto_erosion_parcel) * 100.0**2 / resolution**2 / 1000.0
-    )
-    # kg/cell
-    std_dev_netto_erosion = np.std(arr_netto_erosion_parcel)
-
-    # compute area of parcel (ha)
-    area = len(arr_netto_erosion_parcel.flatten()) / 100.0**2
-    area_parcel = area * resolution**2
-
-    return [total_netto_erosion, mean_netto_erosion, std_dev_netto_erosion, area_parcel]
-
-
-def transform_dict_netto_erosion_to_df(dict_netto_ero):
-    """
-    Transform dictionary of netto erosion to a pandas dataframe format
-
-    Parameters
-    ----------
-    dict_netto_ero: dict
-        {key:value} = {parcel_id:lst_statistics}
-
-        - parcel id: int
-        - lst_statistics: list containing of the following elements:
-
-            - *total_netto_erosion* (float): total netto erosion (
-              ton/pixel/year)
-            - *mean_netto_erosion* (float): mean netto erosion (ton/ha/year)
-            - *std_dev_netto_erosion* (float): standard deviation netto
-              erosion (kg/pixel/year)
-            - *arr_parcel* (float): area of parcel (ha)
-
-    Returns
-    -------
-    df_netto_erosion: pandas.DataFrame
-        Holding statistics for every parcel according to dict_netto_ero
-    """
-
-    lst_columns = [
-        "sum_netto_erosion",
-        "average_netto_erosion",
-        "std_dev_netto_erosion",
-        "area_parcel",
-    ]
-    df_netto_erosion = pd.DataFrame.from_dict(
-        dict_netto_ero, orient="index", columns=lst_columns
-    )
-    df_netto_erosion.index.name = "prc_id"
-
-    return df_netto_erosion
