@@ -72,7 +72,7 @@ python-dateutil==3.0.0
     # via
     #   matplotlib
     #   pandas
-python-dotenv==1.2.3
+python-dotenv==1.2.4
     # via pywatemsedem (setup.py)
 pytz==2026.4
     # via pandas
