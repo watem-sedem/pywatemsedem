@@ -2919,8 +2919,8 @@ class PostProcess(Factory):
         An element is a group of pixels with the same id. Only positive ids
         are considered: pixels (or polygons) with a zero, negative or nodata id
         do not belong to an element. The sediment flowing in and out of an
-        element is derived from the routing arrows that cross the element
-        border (source id != target id): every arrow carries the ``sedi_out``
+        element is derived from the routing vectors that cross the element
+        border (source id != target id): every routing vector carries the ``sedi_out``
         of its source pixel multiplied by its ``part``.
 
         Parameters
@@ -2952,10 +2952,10 @@ class PostProcess(Factory):
             - *npixels* (int): number of pixels of the element
             - *area* (float): area of the element (m²)
             - *sedi_in* (float): sediment flowing into the element, i.e.
-              carried by the routing arrows from pixels outside the element to
+              carried by the routing vectors from pixels outside the element to
               pixels in the element (kg)
             - *sedi_out* (float): sediment flowing out of the element, i.e.
-              carried by the routing arrows from pixels in the element to
+              carried by the routing vectors from pixels in the element to
               pixels outside the element (kg)
             - *sewer_in* (float): sediment entering the sewer in the element
               (kg)
@@ -3048,13 +3048,13 @@ class PostProcess(Factory):
         arr_sewer_in = _values(self.modeloutput.sewer_in.arr)
         arr_sedi_export = _values(self.modeloutput.sedi_export.arr)
 
-        # sediment carried by every routing arrow (routing is 1-based)
+        # sediment carried by every routing vector (routing is 1-based)
         df_routing = self.modeloutput.routing
         rows_source = df_routing["row"].to_numpy() - 1
         cols_source = df_routing["col"].to_numpy() - 1
         ids_source = arr_ids[rows_source, cols_source]
         sedi_out_source = arr_sedi_out[rows_source, cols_source]
-        lst_arrows = []
+        lst_vectors = []
         for i in (1, 2):
             cond = (
                 (df_routing[f"target{i}col"] != -99) & (df_routing[f"part{i}"] > 0)
@@ -3063,7 +3063,7 @@ class PostProcess(Factory):
                 df_routing.loc[cond, f"target{i}row"].to_numpy() - 1,
                 df_routing.loc[cond, f"target{i}col"].to_numpy() - 1,
             ]
-            lst_arrows.append(
+            lst_vectors.append(
                 pd.DataFrame(
                     {
                         "id_source": ids_source[cond],
@@ -3073,12 +3073,12 @@ class PostProcess(Factory):
                     }
                 )
             )
-        df_arrows = pd.concat(lst_arrows, ignore_index=True)
+        df_vectors = pd.concat(lst_vectors, ignore_index=True)
 
-        # select arrows crossing an element border
-        df_arrows = df_arrows[df_arrows["id_source"] != df_arrows["id_target"]]
-        sedi_in = df_arrows.groupby("id_target")["sedi"].sum()
-        sedi_out = df_arrows.groupby("id_source")["sedi"].sum()
+        # select routing vectors crossing an element border
+        df_vectors = df_vectors[df_vectors["id_source"] != df_vectors["id_target"]]
+        sedi_in = df_vectors.groupby("id_target")["sedi"].sum()
+        sedi_out = df_vectors.groupby("id_source")["sedi"].sum()
 
         df_pixels = pd.DataFrame(
             {

@@ -2230,52 +2230,6 @@ def remove_river_routing(df_routing):
     return df_routing
 
 
-def compute_efficiency_buffers(rst_buffer, rst_sedi_in, rst_sedi_out):
-    """Compute efficiency per buffer
-
-    This function calculates the incoming and outgoing sediment per buffer.
-    The deposition is computed by substracting the outgoing from the ingoing
-    sediment.
-
-    Parameters
-    ----------
-    rst_buffer: str or pathlib.Path | str
-        File path of buffer raster with buffer id's
-    rst_sedi_in: str or ppathlib.Path | str
-        File path of WaTEM/SEDEM sedi_in raster, incoming sediment per pixel
-    rst_sedi_out: str or pathlib.Path | str
-        File path of WaTEM/SEDEM sedi_out raster, outgoing sediment per pixel
-
-    Returns
-    -------
-    df_output: pandas.DataFrame
-        Holding results of mass balance of buffers.
-
-        - *buf_id* (float): id of the buffer (as in the buffer raster)
-        - *sedi_in* (float): total incoming sediment in the buffer.
-        - *sedi_out* (float): total outgoing sediment in the buffer.
-        - *buff_sed* (float): amount sediment deposited in the buffer.
-    """
-    arr_buffers, profile = load_raster(rst_buffer)
-    arr_sedi_in, _ = load_raster(rst_sedi_in)
-    arr_sedi_out, _ = load_raster(rst_sedi_out)
-
-    df_out = pd.DataFrame(columns=["NR", "sedi_in", "sedi_out", "buff_sed"])
-    condition = (arr_buffers < 2**14) & (arr_buffers > 0)
-    arr_unique_buffer = np.unique(arr_buffers[condition])
-    for buf_id in arr_unique_buffer:
-        arr_sedi_in_buffer = np.sum(arr_sedi_in[arr_buffers == buf_id])
-        arr_sedi_out_buffer = np.sum(arr_sedi_out[arr_buffers == buf_id])
-        arr_deposition = arr_sedi_in_buffer - arr_sedi_out_buffer
-        df_out.loc[df_out.shape[0] + 1] = [
-            buf_id,
-            arr_sedi_in_buffer,
-            arr_sedi_out_buffer,
-            arr_deposition,
-        ]
-    return df_out
-
-
 def open_txt_routing_file(txt_routing):
     """Open routing file with exceptions and separators as needed.
 

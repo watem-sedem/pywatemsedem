@@ -10,7 +10,6 @@ from pywatemsedem.io.modeloutput import (
     Modeloutput,
     _parse_epsg_from_value,
     check_segment_edges,
-    compute_efficiency_buffers,
     identify_rank_sediment_loads,
 )
 
@@ -90,28 +89,6 @@ def test_modeloutput_all():
     example_out.rusle
     example_out.rusle.plot()
     # example_out.rusle.hv_plot()
-
-
-def test_compute_efficiency_buffers():
-    """Compute efficiency buffers"""
-
-    exp_sedi_in = np.array([12947.483, 17984.963])
-    exp_sedi_out = np.array([3236.8708, 4496.2407])
-    buff_sed = np.array([9710.612, 13488.723])
-
-    folder = Path(r"tests/io/data")
-    filepath_out = folder / "modeloutput"
-    filepath_in = folder / "modelinput"
-
-    df = compute_efficiency_buffers(
-        filepath_in / "buffers.rst",
-        filepath_out / "SediIn_kg.rst",
-        filepath_out / "SediOut_kg.rst",
-    )
-
-    np.testing.assert_allclose(df["sedi_out"], exp_sedi_out, atol=1e-2)
-    np.testing.assert_allclose(df["sedi_in"], exp_sedi_in, atol=1e-2)
-    np.testing.assert_allclose(df["buff_sed"], buff_sed, atol=1e-2)
 
 
 @pytest.mark.parametrize(
