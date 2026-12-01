@@ -1157,6 +1157,37 @@ class PostProcess(Factory):
         -----
         If either ``vct_sewer_in`` or ``vct_sedi_export`` is not available,
         no output file is created and a warning is logged.
+
+        Sinks are the places where sediment leaves the land phase of the
+        model. WaTEM/SEDEM knows two sink mechanisms:
+
+        ::
+
+            Sinks (vct_sinks)
+            ├── River        type = "river"   sedi_export -> vct_sedi_export
+            │                full sink: all sediment entering a river pixel
+            └── Endpoints    type = "sewer"   sewer_in -> vct_sewer_in
+                │            partial sink: the share captured is the
+                │            efficiency in the sewers map
+                ├── type_id 1  e.g. sewers   (user-defined in the type_id
+                ├── type_id 2  e.g. ditches   column of the endpoints vector,
+                └── ...                       see modelinput.sewers_id)
+
+        - Sewers and ditches are the same mechanism in the model: both are
+          endpoints. They can only be distinguished through the ``type_id``
+          defined by the user.
+        - Sediment entering the river is transported further through the
+          river network (see :attr:`sedi_out_cumulative` and
+          :attr:`vct_sedi_export_segments`), sediment entering an endpoint
+          leaves the model.
+        - Not to be confused with the ditches of WaTEM/SEDEM
+          (``include ditches``): these only change the routing, sediment
+          follows the ditch but is not captured.
+
+        Next to deposition on land and the sinks, sediment can also leave
+        the catchment over its border (:attr:`vct_routing_outside_catchment`)
+        or get stuck in pits of the routing (:attr:`vct_routing_pits`); these
+        are not part of ``vct_sinks``.
         """
         if self.vct_sewer_in is None or self.vct_sedi_export is None:
             logger.error(
