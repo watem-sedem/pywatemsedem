@@ -1,17 +1,19 @@
 from pathlib import Path
 
+import geopandas as gpd
 import numpy as np
 import pandas as pd
 import pytest
 from pytest import approx
 
+from pywatemsedem.geo.utils import load_raster
 from pywatemsedem.io.modelinput import Modelinput
 from pywatemsedem.io.modeloutput import (
     Modeloutput,
     _parse_epsg_from_value,
     check_segment_edges,
-    compute_efficiency_buffers,
     identify_rank_sediment_loads,
+    map_rank_sediment_loads,
 )
 
 
@@ -90,28 +92,6 @@ def test_modeloutput_all():
     example_out.rusle
     example_out.rusle.plot()
     # example_out.rusle.hv_plot()
-
-
-def test_compute_efficiency_buffers():
-    """Compute efficiency buffers"""
-
-    exp_sedi_in = np.array([12947.483, 17984.963])
-    exp_sedi_out = np.array([3236.8708, 4496.2407])
-    buff_sed = np.array([9710.612, 13488.723])
-
-    folder = Path(r"tests/io/data")
-    filepath_out = folder / "modeloutput"
-    filepath_in = folder / "modelinput"
-
-    df = compute_efficiency_buffers(
-        filepath_in / "buffers.rst",
-        filepath_out / "SediIn_kg.rst",
-        filepath_out / "SediOut_kg.rst",
-    )
-
-    np.testing.assert_allclose(df["sedi_out"], exp_sedi_out, atol=1e-2)
-    np.testing.assert_allclose(df["sedi_in"], exp_sedi_in, atol=1e-2)
-    np.testing.assert_allclose(df["buff_sed"], buff_sed, atol=1e-2)
 
 
 @pytest.mark.parametrize(
@@ -340,4 +320,36 @@ def test_check_segment_edges():
     np.testing.assert_allclose(up_edges_adj["line_id"], up_edges_nan_exp["line_id"])
     np.testing.assert_allclose(
         up_edges_adj["upstream_line"], up_edges_nan_exp["upstream_line"]
+    )
+
+
+def test_map_rank_sediment_loads(tmp_path):
+    """Test map_rank_sediment_loads maps the ranked sediment loads to points."""
+    folder = Path(r"tests/io/data/modeloutput")
+    rst_sedi_export = folder / "SediExport_kg.rst"
+    rst_endpoints = folder / "sewer_in.rst"
+    vct_out = tmp_path / "rank.shp"
+
+    map_rank_sediment_loads(
+        rst_sedi_export, 20, 31370, vct_out=vct_out, rst_endpoints=rst_endpoints
+    )
+
+    gdf = gpd.read_file(vct_out).sort_values("rank")
+    df_export, _ = identify_rank_sediment_loads(
+        rst_sedi_export, 20, tmp_path / "rank.rst", rst_endpoints=rst_endpoints
+    )
+    df_export = df_export[df_export["class"] != -9999].sort_values("rank")
+
+    assert gdf.crs.to_epsg() == 31370
+    assert gdf["rank"].tolist() == df_export["rank"].tolist() == [1, 2, 3]
+    np.testing.assert_allclose(gdf["sedi_expor"], df_export["sedi_export"])
+    # every point lies at the centre of the ranked pixel (1-based row and col)
+    _, profile = load_raster(rst_sedi_export)
+    resolution = profile["transform"].a
+    x_left, y_upper = profile["transform"].c, profile["transform"].f
+    np.testing.assert_allclose(
+        gdf.geometry.x, x_left + (df_export["col"].to_numpy() - 0.5) * resolution
+    )
+    np.testing.assert_allclose(
+        gdf.geometry.y, y_upper - (df_export["row"].to_numpy() - 0.5) * resolution
     )

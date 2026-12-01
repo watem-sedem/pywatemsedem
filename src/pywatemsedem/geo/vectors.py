@@ -570,7 +570,8 @@ def infer_id_column(gdf, requested=None, required=False):
 def delete_vector(vct_in):
     """Delete a vector dataset, including all shapefile sidecar files.
 
-    Files that do not exist are ignored.
+    Next to the shapefile sidecar files, the ``.mshp`` file SAGA-GIS writes
+    next to a shapefile is deleted too. Files that do not exist are ignored.
 
     Parameters
     ----------
@@ -579,7 +580,7 @@ def delete_vector(vct_in):
     """
     vct_in = Path(vct_in)
     if vct_in.suffix.lower() == ".shp":
-        for suffix in SUFFIXES_SHP:
+        for suffix in [*SUFFIXES_SHP, ".mshp"]:
             vct_in.with_suffix(suffix).unlink(missing_ok=True)
     else:
         vct_in.unlink(missing_ok=True)

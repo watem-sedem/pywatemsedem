@@ -567,23 +567,6 @@ def compute_statistics_rasters_per_polygon_vector(
     return gdf
 
 
-@valid_input(dict={"rst_in": valid_raster})
-def rst_to_vct_points(rst_in, vct_out):
-    """Convert all non-nodata values in a raster to a vector point file.
-
-    Parameters
-    ----------
-    rst_in : str or pathlib.Path
-        File path of the raster file that should be converted to a shapefile.
-    vct_out : pathlib.Path
-        File path of the destination vector.
-    """
-    cmd_args = ["saga_cmd", SAGA_FLAGS, "shapes_grid", "3"]
-    cmd_args += ["-GRIDS", str(rst_in)]
-    cmd_args += ["-POINTS", str(vct_out)]
-    execute_saga(cmd_args)
-
-
 @valid_input(dict={"vct_in": valid_vector})
 def vct_to_rst_value_gdal(
     vct_in, rst_out, raster_properties, nodata=-9999, alltouched=True, dtype=None

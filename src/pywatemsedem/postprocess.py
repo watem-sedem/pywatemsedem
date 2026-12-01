@@ -1,5 +1,7 @@
 import logging
 import shutil
+import tempfile
+import warnings
 from pathlib import Path
 
 import geopandas as gpd
@@ -7,16 +9,13 @@ import numpy as np
 import pandas as pd
 import shapely
 
-from pywatemsedem.defaults import SAGA_FLAGS
+from pywatemsedem.catchment import Catchment
 from pywatemsedem.geo.factory import Factory
-from pywatemsedem.geo.rasterproperties import RasterProperties
+from pywatemsedem.geo.rasters import RasterMemory
 from pywatemsedem.geo.utils import (
-    compute_statistics_rasters_per_polygon_vector,
-    execute_saga,
+    create_filename,
     load_raster,
     raster_array_to_pandas_dataframe,
-    raster_dataframe_to_arr,
-    set_no_data_rst,
     write_arr_as_rst,
 )
 from pywatemsedem.geo.vectors import delete_vector, infer_id_column
@@ -24,17 +23,9 @@ from pywatemsedem.grasstrips import estimate_ste
 from pywatemsedem.io.modelinput import Modelinput
 from pywatemsedem.io.modeloutput import (
     Modeloutput,
-    compute_efficiency_buffers,
-    create_deposition_raster,
-    create_erosion_raster,
     define_subcatchments_saga,
-    load_total_sediment_file,
     make_routing_vct_saga,
-    open_txt_routing_file,
 )
-from pywatemsedem.io.plots import plot_cumulative_sedimentload
-from pywatemsedem.scenario import WSException
-from pywatemsedem.tools import package_resource
 from pywatemsedem.valid import (
     valid_routing_sedi_out_vector,
 )
@@ -85,21 +76,28 @@ class PostProcess(Factory):
         # DATA
         self._routing_non_river = None
         self._routing_river = None
+        self._routing_pits = None
+        self._vct_routing_pits = None
         self._vct_routing = None
         self._vct_routing_missing = None
         self._vct_routing_non_river = None
         self._vct_routing_river = None
+        self._vct_routing_outside_catchment = None
         self._vct_sedi_export = None
+        self._vct_river = None
+        self._vct_sedi_export_segments = None
         self._vct_sewer_in = None
         self._vct_sinks = None
+        self._erosion = None
+        self._deposition = None
+        self._sedi_out_cumulative = None
+        self._subcatchment_cache = {}
         self._vct_grass_strips = None
+        self._vct_parcels = None
         self._vct_poi = None
         self._vct_buffers = None
         self._vct_priority_subcatchments = None
         self._vct_priority_points = None
-        self._vct_point = None
-        self._vct_points_dummy = {}
-        self._sinks = None
 
         # general
         self.ini = Path(ini)
@@ -121,8 +119,8 @@ class PostProcess(Factory):
         # Set rp AFTER super().__init__() since Factory.__init__ resets self._rp
         self.rp = self.modelinput.rp
 
-        # Enable automatic cleanup of stale postprocessing shapefiles.
-        self.auto_cleanup_postprocessing_shapefiles = True
+        # Set the model mask, required by the raster and vector factories
+        self.mask = self.modelinput.mask.file_path
 
     @property
     def epsg(self):
@@ -142,34 +140,12 @@ class PostProcess(Factory):
         out_dir.mkdir(parents=True, exist_ok=True)
         return out_dir
 
-    def _point_target_output_dir(self, parent_property_name):
-        """Resolve output folder for point-target subcatchment workflows.
-
-        Parameters
-        ----------
-        parent_property_name : str
-            Name of the parent vector property (e.g. ``"vct_poi"``,
-            ``"vct_priority_points"``). Used to determine the appropriate
-            workflow subfolder.
-
-        Returns
-        -------
-        pathlib.Path
-            Output directory for the workflow.
-        """
-        if parent_property_name == "vct_poi":
-            return self._workflow_subdir("poi")
-        if parent_property_name == "vct_priority_points":
-            return self._workflow_subdir("priority")
-        return self.postprocessing_folder
-
     def _set_vector_from_input(
         self,
         vector_input,
         attr_name,
         geometry_type,
         field_name,
-        plot_title=None,
         init_subcatchments=False,
         ensure_internal_id=True,
     ):
@@ -186,17 +162,12 @@ class PostProcess(Factory):
             ``"Polygon"``).
         field_name : str
             Field name used in error messages.
-        plot_title : str, optional
-            Title for the attached plot helper. If provided, a ``plot()``
-            method is attached to the vector object.
         init_subcatchments : bool, default False
             If ``True``, initialise ``vct_subcatchments`` to ``None``.
         ensure_internal_id : bool, default True
             If ``True``, ensure an integer ``id`` column exists on the
             vector object.
         """
-        if self.mask is None:
-            self.mask = self.modelinput.mask.file_path
 
         if not isinstance(vector_input, (str, Path)):
             msg = f"'{field_name}' must be set with a path (str or pathlib.Path)."
@@ -215,8 +186,7 @@ class PostProcess(Factory):
 
         setattr(self, attr_name, vector_obj)
 
-        if plot_title is not None:
-            self._attach_vector_plot(vector_obj, title=plot_title)
+        self._attach_vector_plot(vector_obj)
 
     @property
     def routing_non_river(self):
@@ -281,6 +251,163 @@ class PostProcess(Factory):
         )
 
     @property
+    def routing_pits(self):
+        """Return the routing pits raster.
+
+        If the raster does not exist yet, it is created via
+        :meth:`make_routing_pits`. If the routing has no pits, no raster is
+        generated and ``None`` is returned.
+        """
+        if self._routing_pits is None:
+            rst_out = self.make_routing_pits()
+            if rst_out is None:
+                return None
+            self.routing_pits = rst_out
+        return self._routing_pits
+
+    @routing_pits.setter
+    def routing_pits(self, raster):
+        """Set the routing pits raster.
+
+        Parameters
+        ----------
+        raster: pathlib.Path or str
+            Path to an existing routing pits raster.
+        """
+        self._routing_pits = self.raster_factory(raster, flag_mask=False)
+
+    def make_routing_pits(self):
+        """Make a raster with the pits in the routing.
+
+        A pit is a pixel in the model domain that is not the source of any
+        routing vector in ``self.modeloutput.routing``: the water and sediment
+        flowing into a pit do not drain onward. River pixels, sewer pixels
+        (non-zero ``self.modeloutput.sewer_in``) and outlet pixels
+        (``self.modelinput.outlet``, if available) are sinks by design and are
+        not considered as pits.
+
+        Every pit gets a unique id, ordered from the highest to the lowest
+        incoming sediment (``self.modeloutput.sedi_in``): id 1 is the pit
+        receiving most sediment. Other pixels in the model domain are zero,
+        pixels outside the model domain are nodata. The raster is written to
+        ``routing_pits.rst`` in ``self.postprocessing_folder``. As the raster
+        holds an id per pit, it can be used directly as elements in
+        :meth:`calculate_sediment_balance`.
+
+        Returns
+        -------
+        rst_out: pathlib.Path or None
+            Path to the created routing pits raster, None if the routing has
+            no pits.
+        """
+        nodata = self.rp.nodata
+        arr_mask = self.modelinput.mask.arr
+        if pd.isna(nodata):
+            in_domain = ~np.isnan(arr_mask)
+        else:
+            in_domain = arr_mask != nodata
+
+        # pixels that are the source of a routing vector (routing is 1-based)
+        df_routing = self.modeloutput.routing
+        source_rows = df_routing["row"].to_numpy() - 1
+        source_cols = df_routing["col"].to_numpy() - 1
+        is_source = np.zeros(arr_mask.shape, dtype=bool)
+        is_source[source_rows, source_cols] = True
+
+        # river, sewer and outlet pixels are sinks by design
+        is_sink = self.modelinput.compositelanduse.arr == -1
+        arr_sewer_in = self.modeloutput.sewer_in.arr
+        if pd.isna(nodata):
+            is_sink |= ~np.isnan(arr_sewer_in) & (arr_sewer_in != 0)
+        else:
+            is_sink |= (arr_sewer_in != nodata) & (arr_sewer_in != 0)
+        try:
+            is_sink |= self.modelinput.outlet.arr == 1
+        except OSError:
+            logger.info("No outlet raster available, outlets are not excluded.")
+
+        is_pit = in_domain & ~is_source & ~is_sink
+        n_pits = int(is_pit.sum())
+        if n_pits == 0:
+            logger.warning("No pits found in the routing, no raster generated.")
+            return None
+        logger.info(f"{n_pits} pits found in the routing.")
+
+        # number the pits from the highest to the lowest incoming sediment
+        rows, cols = np.nonzero(is_pit)
+        arr_sedi_in = _raster_values(self.modeloutput.sedi_in.arr, nodata)
+        order = np.argsort(-arr_sedi_in[rows, cols], kind="stable")
+        arr = np.where(in_domain, 0, nodata).astype(np.int32)
+        arr[rows[order], cols[order]] = np.arange(1, n_pits + 1)
+
+        rst_out = self.postprocessing_folder / "routing_pits.rst"
+        write_arr_as_rst(arr, rst_out, "int32", self.rp.rasterio_profile)
+        return rst_out
+
+    @property
+    def vct_routing_pits(self):
+        """Return the routing pits point vector object.
+
+        If the vector does not exist yet, it is created via
+        :meth:`make_routing_pits_vct`. If the routing has no pits (see
+        :attr:`routing_pits`), no vector is generated and ``None`` is returned.
+        The subcatchment of every pit can be delineated with
+        ``identify_subcatchments("vct_routing_pits")``.
+        """
+        if self._vct_routing_pits is None:
+            vct_out = self.make_routing_pits_vct()
+            if vct_out is None:
+                return None
+            self.vct_routing_pits = vct_out
+        return self._vct_routing_pits
+
+    @vct_routing_pits.setter
+    def vct_routing_pits(self, vector_input):
+        """Set the routing pits vector object from a file path.
+
+        Parameters
+        ----------
+        vector_input: pathlib.Path or str
+            Path to an existing routing pits vector shapefile. The file is
+            loaded via :meth:`vector_factory` so the result exposes
+            ``.file_path`` and ``.geodata``.
+        """
+        self._set_vector_from_input(
+            vector_input,
+            "_vct_routing_pits",
+            "Point",
+            "vct_routing_pits",
+            init_subcatchments=True,
+        )
+
+    def make_routing_pits_vct(self):
+        """Make a point vector file of the routing pits.
+
+        Every pit of :attr:`routing_pits` becomes a point at the pixel centre
+        (see :func:`pywatemsedem.geo.rasters.AbstractRaster.to_points`) with
+        the pit ``id``, the 1-based ``row`` and ``col`` of the pixel and the
+        incoming sediment ``sedi_in`` (kg), ordered by ``id`` (from the highest
+        to the lowest incoming sediment).
+
+        Returns
+        -------
+        vct_out: pathlib.Path or None
+            Path to the created routing pits vector shapefile, None if the
+            routing has no pits.
+        """
+        if self.routing_pits is None:
+            return None
+        gdf = self.routing_pits.to_points(column="id")
+        arr_sedi_in = _raster_values(self.modeloutput.sedi_in.arr, self.rp.nodata)
+        gdf["sedi_in"] = arr_sedi_in[gdf["row"] - 1, gdf["col"] - 1]
+        gdf = gdf.sort_values("id").reset_index(drop=True)
+
+        vct_out = self.postprocessing_folder / "routing_pits.shp"
+        delete_vector(vct_out)
+        gdf.to_file(vct_out, spatial_index="YES")
+        return vct_out
+
+    @property
     def vct_routing(self):
         """Return the routing vector object.
 
@@ -308,7 +435,6 @@ class PostProcess(Factory):
             "_vct_routing",
             "LineString",
             "vct_routing",
-            plot_title="Catchment mask + rivers + routing",
         )
 
     def _add_sedi_out_to_routing_vct(self, file_path):
@@ -344,7 +470,7 @@ class PostProcess(Factory):
 
         Sediment output values from ``modeloutput.sedi_out`` are coupled
         to each routing line via :func:`couple_sedi_out_routing`, adding the
-        ``sedi_out`` column (sediment carried by this specific arrow).
+        ``sedi_out`` column (sediment carried by this specific routing vector).
 
         Parameters
         ----------
@@ -411,13 +537,12 @@ class PostProcess(Factory):
             "_vct_routing_missing",
             "LineString",
             "vct_routing_missing",
-            plot_title="Catchment mask + rivers + missing routing",
         )
 
     def make_routing_missing_vct(self, extent=None, tile_number=None, tag=""):
         """Make a routing missing vector file based on routing missing file
 
-        Same column enrichment as :meth:`make_routing_vct`: a per-arrow
+        Same column enrichment as :meth:`make_routing_vct`: a per-routing-vector
         ``sedi_out`` column derived from ``modeloutput.sedi_out``.
 
         Parameters
@@ -468,7 +593,6 @@ class PostProcess(Factory):
             "_vct_routing_non_river",
             "LineString",
             "vct_routing_non_river",
-            plot_title="Catchment mask + rivers + non-river routing",
         )
 
     def make_routing_non_river_vct(self, extent=None, tile_number=None, tag=""):
@@ -525,7 +649,6 @@ class PostProcess(Factory):
             "_vct_routing_river",
             "LineString",
             "vct_routing_river",
-            plot_title="Catchment mask + rivers + river routing",
         )
 
     def make_routing_river_vct(self, extent=None, tile_number=None, tag=""):
@@ -564,6 +687,52 @@ class PostProcess(Factory):
         return self._add_sedi_out_to_routing_vct(file_path)
 
     @property
+    def vct_routing_outside_catchment(self):
+        """Return the vector of routing vectors leaving the catchment.
+
+        If the vector does not exist yet, it is created via
+        :meth:`select_routing_to_outside_catchment`.
+        """
+        if self._vct_routing_outside_catchment is None:
+            self.vct_routing_outside_catchment = (
+                self.select_routing_to_outside_catchment()
+            )
+        return self._vct_routing_outside_catchment
+
+    @vct_routing_outside_catchment.setter
+    def vct_routing_outside_catchment(self, vector_input):
+        """Set the routing-outside-catchment vector object from a file path."""
+        self._set_vector_from_input(
+            vector_input,
+            "_vct_routing_outside_catchment",
+            "LineString",
+            "vct_routing_outside_catchment",
+        )
+
+    def select_routing_to_outside_catchment(self):
+        """Select the routing vectors that leave the catchment (``lnduTarg == 0``).
+
+        Uses :attr:`vct_routing` as input, so it must already have
+        ``sedi_out`` (and ``lnduTarg``) coupled onto it.
+
+        Returns
+        -------
+        file_path: pathlib.Path
+            Path to the created routing-outside-catchment vector shapefile.
+        """
+        valid_routing_sedi_out_vector(self)
+
+        logger.info("Determining routing out of the catchment...")
+
+        file_path = self.postprocessing_folder / "routing_outside_catchment.shp"
+        if not file_path.exists():
+            gdf_routing = self.vct_routing.geodata
+            gdf_routing_outside = gdf_routing[gdf_routing["lnduTarg"] == 0]
+            gdf_routing_outside.to_file(file_path, spatial_index="YES")
+
+        return file_path
+
+    @property
     def vct_sedi_export(self):
         """Return the sedi_export vector file path.
 
@@ -590,7 +759,6 @@ class PostProcess(Factory):
             "_vct_sedi_export",
             "Point",
             "vct_sedi_export",
-            plot_title="Catchment mask + rivers + sediment export",
         )
 
     def make_sedi_export_vct(self):
@@ -606,8 +774,129 @@ class PostProcess(Factory):
             / f"{self.modeloutput.sedi_export.file_path.stem}.shp"
         )
         _convert_rst_sinks_to_vct(
-            self.modeloutput.sedi_export.file_path, vct_out, "river", self.epsg
+            self.modeloutput.sedi_export, vct_out, "river", self.epsg
         )
+        return vct_out
+
+    @property
+    def vct_river(self):
+        """Return the river (line) vector object."""
+        return self._vct_river
+
+    @vct_river.setter
+    def vct_river(self, vector_input):
+        """Set the river vector object from a file path.
+
+        Setting a new river resets :attr:`vct_sedi_export_segments`.
+
+        Parameters
+        ----------
+        vector_input: pathlib.Path or str
+            Path to the river (line) vector shapefile used to make the model
+            input.
+        """
+        self._set_vector_from_input(
+            vector_input,
+            "_vct_river",
+            "LineString",
+            "vct_river",
+            ensure_internal_id=False,
+        )
+        self._vct_sedi_export_segments = None
+
+    @property
+    def vct_sedi_export_segments(self):
+        """Return the sedi_export per river segment (line) vector object.
+
+        If the vector does not exist yet, it is created from :attr:`vct_river`
+        via :meth:`make_sedi_export_segments_vct`.
+        """
+        if self._vct_sedi_export_segments is None:
+            self.vct_sedi_export_segments = self.make_sedi_export_segments_vct()
+        return self._vct_sedi_export_segments
+
+    @vct_sedi_export_segments.setter
+    def vct_sedi_export_segments(self, vector_input):
+        """Set the sedi_export per river segment vector object from a file path.
+
+        Parameters
+        ----------
+        vector_input: pathlib.Path or str
+            Path to an existing sedi_export per river segment vector shapefile.
+        """
+        self._set_vector_from_input(
+            vector_input,
+            "_vct_sedi_export_segments",
+            "LineString",
+            "vct_sedi_export_segments",
+        )
+
+    def make_sedi_export_segments_vct(self):
+        """Make a sedi_export vector file per river segment.
+
+        The river segments are made from :attr:`vct_river` in the same way as
+        the river segment raster of the model input (see
+        :attr:`pywatemsedem.catchment.Catchment.vct_river`): the river lines are
+        clipped to the catchment and topologized with SAGA-GIS
+        (:func:`pywatemsedem.catchment.Catchment.topologize_river`), the
+        segment id is the ``line_id`` of the topology. The sediment input in
+        every river segment (``Total sediment segments.txt``, see
+        :attr:`pywatemsedem.io.modeloutput.Modeloutput.total_sediment_segments`)
+        is linked to these segments. The output holds the columns:
+
+        - ``id``: river segment id
+        - ``sediment``: sediment input in the segment (ton)
+        - ``sed_per_m``: sediment input per meter segment length (ton/m)
+        - ``type``, ``cumsum``, ``cumperc``: as in :meth:`make_sedi_export_vct`
+
+        Segments without model output get no data values.
+
+        Returns
+        -------
+        file_path: pathlib.Path
+            Path to the created sedi_export per river segment shapefile.
+        """
+        if self.vct_river is None:
+            msg = (
+                "Set 'vct_river' before making the sediment export per river "
+                "segment vector."
+            )
+            raise ValueError(msg)
+
+        # make the river segments as for the model input
+        vct_river_clipped = create_filename(".shp")
+        vct_river_topology = create_filename(".shp")
+        self.vector_factory(self.vct_river.file_path, "LineString").write(
+            vct_river_clipped
+        )
+        Catchment.topologize_river(
+            vct_river_clipped, vct_river_topology, self.modelinput.mask.file_path
+        )
+        gdf_segments = gpd.read_file(vct_river_topology)[["line_id", "geometry"]]
+        gdf_segments = gdf_segments.rename(columns={"line_id": "id"})
+        gdf_segments["id"] = gdf_segments["id"].astype(np.int64)
+        delete_vector(vct_river_clipped)
+        delete_vector(vct_river_topology)
+
+        # convert from kg to tonnes
+        sediment = np.round(
+            self.modeloutput.total_sediment_segments["Sediment"] / 1000, 3
+        ).rename("sediment")
+        gdf_segments = gdf_segments.merge(
+            sediment, left_on="id", right_index=True, how="left"
+        )
+        gdf_segments["sed_per_m"] = gdf_segments["sediment"] / gdf_segments.length
+        gdf_segments["type"] = "river"
+        gdf_segments = gdf_segments.sort_values("sediment", ascending=False)
+        gdf_segments["cumsum"] = gdf_segments["sediment"].cumsum()
+        gdf_segments["cumperc"] = (
+            gdf_segments["cumsum"] / gdf_segments["sediment"].sum()
+        ) * 100
+        gdf_segments = gdf_segments.reset_index(drop=True)
+
+        vct_out = self.postprocessing_folder / "SediExport_segments.shp"
+        delete_vector(vct_out)
+        gdf_segments.to_file(vct_out, spatial_index="YES")
         return vct_out
 
     @property
@@ -637,11 +926,15 @@ class PostProcess(Factory):
             "_vct_sewer_in",
             "Point",
             "vct_sewer_in",
-            plot_title="Catchment mask + rivers + sewer inflow",
         )
 
     def make_sewer_in_vct(self):
         """Make a sewer_in vector file from the raster.
+
+        If the model input holds a sewers id raster
+        (``self.modelinput.sewers_id``), every point gets the endpoint type of
+        its pixel (``type_id``, e.g. 1: sewers, 2: ditches), so the sewer
+        inflow can be split per endpoint type.
 
         Returns
         -------
@@ -653,7 +946,11 @@ class PostProcess(Factory):
             / f"{self.modeloutput.sewer_in.file_path.stem}.shp"
         )
         _convert_rst_sinks_to_vct(
-            self.modeloutput.sewer_in.file_path, vct_out, "sewer", self.epsg
+            self.modeloutput.sewer_in,
+            vct_out,
+            "sewer",
+            self.epsg,
+            type_ids=self.modelinput.sewers_id,
         )
         return vct_out
 
@@ -684,7 +981,6 @@ class PostProcess(Factory):
             "_vct_sinks",
             "Point",
             "vct_sinks",
-            plot_title="Catchment mask + rivers + sinks",
         )
 
     def merge_vct_sinks(self):
@@ -707,6 +1003,37 @@ class PostProcess(Factory):
         -----
         If either ``vct_sewer_in`` or ``vct_sedi_export`` is not available,
         no output file is created and a warning is logged.
+
+        Sinks are the places where sediment leaves the land phase of the
+        model. WaTEM/SEDEM knows two sink mechanisms:
+
+        ::
+
+            Sinks (vct_sinks)
+            ├── River        type = "river"   sedi_export -> vct_sedi_export
+            │                full sink: all sediment entering a river pixel
+            └── Endpoints    type = "sewer"   sewer_in -> vct_sewer_in
+                │            partial sink: the share captured is the
+                │            efficiency in the sewers map
+                ├── type_id 1  e.g. sewers   (user-defined in the type_id
+                ├── type_id 2  e.g. ditches   column of the endpoints vector,
+                └── ...                       see modelinput.sewers_id)
+
+        - Sewers and ditches are the same mechanism in the model: both are
+          endpoints. They can only be distinguished through the ``type_id``
+          defined by the user.
+        - Sediment entering the river is transported further through the
+          river network (see :attr:`sedi_out_cumulative` and
+          :attr:`vct_sedi_export_segments`), sediment entering an endpoint
+          leaves the model.
+        - Not to be confused with the ditches of WaTEM/SEDEM
+          (``include ditches``): these only change the routing, sediment
+          follows the ditch but is not captured.
+
+        Next to deposition on land and the sinks, sediment can also leave
+        the catchment over its border (:attr:`vct_routing_outside_catchment`)
+        or get stuck in pits of the routing (:attr:`vct_routing_pits`); these
+        are not part of ``vct_sinks``.
         """
         if self.vct_sewer_in is None or self.vct_sedi_export is None:
             logger.error(
@@ -746,7 +1073,6 @@ class PostProcess(Factory):
         gdf_sinks.to_file(vct_out, spatial_index="YES")
 
         self.vct_sinks = vct_out
-        self._auto_cleanup_postprocessing_shapefiles()
 
     @property
     def vct_grass_strips(self):
@@ -769,7 +1095,6 @@ class PostProcess(Factory):
             "_vct_grass_strips",
             "Polygon",
             "vct_grass_strips",
-            plot_title="Catchment mask + rivers + grass strips",
         )
 
         gdf_grass = self._vct_grass_strips.geodata.copy()
@@ -779,114 +1104,35 @@ class PostProcess(Factory):
             gdf_grass = gdf_grass.rename(columns={"NR": "id"})
             self._vct_grass_strips.geodata = gdf_grass
 
-    def process_grass_strips(self, compute_priority=True):
-        """Compute grass strips efficiency and compute priority
+    @property
+    def vct_parcels(self):
+        """Return the parcels vector object."""
+        return self._vct_parcels
+
+    @vct_parcels.setter
+    def vct_parcels(self, vector_input):
+        """Set the parcels vector object from a file path.
 
         Parameters
         ----------
-        compute_priority: bool, optional
-            Compute priorities for grass strips based on deposition in grass strip.
-
-        Notes
-        -----
-        This method updates ``self.vct_grass_strips.geodata`` in place with
-        columns from :func:`pywatemsedem.postprocess._compute_efficiency_grass_strips`
-        and, if ``compute_priority=True``, additional cumulative metrics.
+        vector_input: pathlib.Path or str
+            Path to an existing parcels vector shapefile. The file is loaded
+            via :meth:`vector_factory` so the result exposes ``.file_path``
+            and ``.geodata``. A ``NR`` column is used as ``id`` column.
         """
-        logger.info("Calculating in- and output of sediment for every grass strip...")
-
-        if self.vct_grass_strips is None:
-            msg = (
-                "No grass strips vector available. Set 'vct_grass_strips' "
-                "first with a path."
-            )
-            raise ValueError(msg)
-
-        grass_dir = self._workflow_subdir("grass_strips")
-        rst_grass_strips_id = grass_dir / "grass_strips_id.rst"
-
-        gdf_grass_strips = self.vct_grass_strips.geodata.copy()
-        if "id" not in gdf_grass_strips.columns:
-            msg = (
-                "Grass strips vector must contain an 'id' column. "
-                "Provide 'NR' in the input vector so it can be renamed to 'id'."
-            )
-            raise ValueError(msg)
-
-        arr_grass_strips_id = self.vct_grass_strips.rasterize(
-            self.modelinput.compositelanduse.file_path,
-            self.epsg,
-            col="id",
-            dtype_raster="integer",
-            nodata=-9999,
-            gdal=False,
+        self._set_vector_from_input(
+            vector_input,
+            "_vct_parcels",
+            "Polygon",
+            "vct_parcels",
         )
 
-        # Validate that every -6 compositelanduse cell maps to a rasterized
-        # grass-strip pixel.
-        arr_compositelanduse = self.modelinput.compositelanduse.arr
-        mask_grass_compositelanduse = arr_compositelanduse == -6
-        nodata_grass_ids = -9999
-
-        mask_grass_rasterized = (arr_grass_strips_id != nodata_grass_ids) & (
-            arr_grass_strips_id > 0
-        )
-
-        missing_mask = mask_grass_compositelanduse & (~mask_grass_rasterized)
-        if np.any(missing_mask):
-            rows_missing, cols_missing = np.where(missing_mask)
-            preview = ", ".join(
-                [
-                    f"(row={int(r) + 1}, col={int(c) + 1})"
-                    for r, c in zip(rows_missing[:10], cols_missing[:10])
-                ]
-            )
-            msg = (
-                "Rasterized grass strips do not fully cover compositelanduse "
-                "grass-strip cells (-6). "
-                f"Missing coverage for {len(rows_missing)} cell(s). "
-                f"Examples: {preview}."
-            )
-            raise ValueError(msg)
-
-        write_arr_as_rst(
-            arr_grass_strips_id,
-            rst_grass_strips_id,
-            np.int32,
-            self.rp.rasterio_profile,
-        )
-
-        _, _, df_grass_strips_eff = _compute_efficiency_grass_strips(
-            self.modeloutput.routing.file_path,
-            rst_grass_strips_id,
-            self.modelinput.compositelanduse.file_path,
-            self.modeloutput.sedi_out.file_path,
-        )
-
-        gdf_grass_strips = gdf_grass_strips.merge(
-            df_grass_strips_eff,
-            on="id",
-            how="left",
-        )
-        if compute_priority:
-            # `grass_dir` only holds the intermediate raster used above; the
-            # cdf plot is a final result and is written directly to the main
-            # postprocessing folder.
-            gdf_grass_strips = _compute_cdf_sediment_load(
-                gdf_grass_strips,
-                "sed",
-                self.postprocessing_folder,
-                ignore_negative_values=True,
-                sort_ascending=False,
-                tag="grass_strips",
-                plot=True,
-            )
-
-        # Keep grass-strip statistics on the active vector object so downstream
-        # calls can directly use ``pp.vct_grass_strips.geodata``.
-        self._vct_grass_strips.geodata = gdf_grass_strips
-
-        shutil.rmtree(grass_dir, ignore_errors=True)
+        gdf_parcels = self._vct_parcels.geodata.copy()
+        if "NR" in gdf_parcels.columns:
+            if "id" in gdf_parcels.columns:
+                gdf_parcels = gdf_parcels.drop(columns=["id"])
+            gdf_parcels = gdf_parcels.rename(columns={"NR": "id"})
+            self._vct_parcels.geodata = gdf_parcels
 
     def add_poi(
         self,
@@ -999,8 +1245,6 @@ class PostProcess(Factory):
 
         gdf_poi.to_file(vct_poi)
         self.vct_poi = vct_poi
-        self._auto_cleanup_postprocessing_shapefiles()
-
         return vct_poi
 
     @property
@@ -1029,7 +1273,6 @@ class PostProcess(Factory):
             "_vct_poi",
             "Point",
             "vct_poi",
-            plot_title="Catchment mask + rivers + points of interest",
             init_subcatchments=True,
             ensure_internal_id=False,
         )
@@ -1060,7 +1303,6 @@ class PostProcess(Factory):
             "_vct_priority_points",
             "Point",
             "vct_priority_points",
-            plot_title="Catchment mask + rivers + priority points",
             init_subcatchments=True,
             ensure_internal_id=False,
         )
@@ -1094,8 +1336,6 @@ class PostProcess(Factory):
             is loaded via :meth:`vector_factory` so the result exposes
             ``.file_path`` and ``.geodata``.
         """
-        if self.mask is None:
-            self.mask = self.modelinput.mask.file_path
 
         if not isinstance(vector_input, (str, Path)):
             msg = (
@@ -1121,10 +1361,10 @@ class PostProcess(Factory):
         """Return the buffers vector object.
 
         If the buffers vector does not exist yet, it is created with default
-        settings via :meth:`add_buffers`.
+        settings via :meth:`vectorize_modelinput_buffers`.
         """
         if self._vct_buffers is None:
-            self.vct_buffers = self.add_buffers()
+            self.vectorize_modelinput_buffers()
         return self._vct_buffers
 
     @vct_buffers.setter
@@ -1134,21 +1374,19 @@ class PostProcess(Factory):
         Parameters
         ----------
         vector_input: pathlib.Path or str
-            Path to an existing buffers vector shapefile. The file is loaded via
-            :meth:`vector_factory` so the result exposes ``.file_path`` and
-            ``.geodata``.
+            Path to an existing buffers vector shapefile. The file is loaded
+            via :meth:`vector_factory` so the result exposes ``.file_path``
+            and ``.geodata``.
         """
         self._set_vector_from_input(
             vector_input,
             "_vct_buffers",
             "Polygon",
             "vct_buffers",
-            plot_title="Catchment mask + rivers + buffers",
             init_subcatchments=True,
-            ensure_internal_id=False,
         )
 
-    def add_buffers(self, filename="buffers.shp"):
+    def vectorize_modelinput_buffers(self, filename="buffers.shp"):
         """Create a buffers vector from ``modelinput.buffers``.
 
         Buffers are always derived by vectorizing
@@ -1224,90 +1462,15 @@ class PostProcess(Factory):
         delete_vector(vct_buffers)
         gdf_buffers.to_file(vct_buffers, spatial_index="YES")
 
-        self.vct_buffers = vct_buffers
-        self._auto_cleanup_postprocessing_shapefiles()
-        return vct_buffers
-
-    def identify_subcatchments_to_buffers(self):
-        """Define the separate subcatchments to the buffer outlets.
-
-        See :func:`pywatemsedem.postprocess._identify_subcatchments_to_target_ids`
-        """
-        vct_buffers = self.vct_buffers
-
-        routing_nonriver = self.routing_non_river.file_path
-        if not routing_nonriver.exists():
-            self.remove_river_routing()
-
-        arr_buffers = self.modelinput.buffers.arr.astype(np.int64)
-        unique_ids = np.unique(arr_buffers[arr_buffers > 0])
-        exid_offset = 2**14
-
-        # WaTEM/SEDEM buffer maps can encode buffer body as id+2**14 and
-        # outlet cells as plain id; for delineation we need the outlet ids.
-        if np.any(unique_ids > exid_offset):
-            outlet_ids = unique_ids[(unique_ids > 0) & (unique_ids <= exid_offset)]
-        else:
-            outlet_ids = unique_ids
-
-        if outlet_ids.size == 0:
-            msg = "No buffer outlet ids found in modelinput buffers raster."
-            raise ValueError(msg)
-
-        nodata = self.rp.nodata
-        arr_buffer_outlets = np.where(
-            np.isin(arr_buffers, outlet_ids),
-            arr_buffers,
-            nodata,
-        ).astype(np.float32)
-
-        buffer_dir = self._workflow_subdir("buffers")
-        rst_buffer_outlets = buffer_dir / "buffers_outlet_ids.rst"
-        write_arr_as_rst(
-            arr_buffer_outlets,
-            rst_buffer_outlets,
-            arr_buffer_outlets.dtype,
-            self.rp.rasterio_profile,
-        )
-
-        _, vct_subcatchments = _identify_subcatchments_to_target_ids(
-            rst_buffer_outlets,
-            routing_nonriver,
-            buffer_dir,
-            self.rp,
-            tag="subcatchments_to_buffers",
-        )
-
-        gdf_subcatchments = gpd.read_file(vct_subcatchments)
-        if "VALUE" in gdf_subcatchments.columns:
-            gdf_subcatchments["id"] = pd.to_numeric(
-                gdf_subcatchments["VALUE"],
-                errors="coerce",
-            ).astype("Int64")
-            gdf_subcatchments = gdf_subcatchments.drop(columns=["VALUE"])
-        elif "id" not in gdf_subcatchments.columns:
-            msg = "Buffer subcatchments output does not contain 'VALUE' or 'id'."
-            raise ValueError(msg)
-
-        # `buffer_dir` only ever holds intermediate delineation helper files
-        # (the raster of outlet ids, SAGA outputs): the final result is
-        # written directly to the main postprocessing folder, named after
-        # the buffers vector, and the now-empty (of anything meaningful)
-        # helper folder is removed.
-        subcatchments_name = f"{vct_buffers.file_path.stem}_subcatchments.shp"
-        vct_subcatchments = self.postprocessing_folder / subcatchments_name
-        delete_vector(vct_subcatchments)
-        gdf_subcatchments.to_file(vct_subcatchments, spatial_index="YES")
-        vct_buffers.vct_subcatchments = self.vector_factory(
-            Path(vct_subcatchments),
+        self._set_vector_from_input(
+            vct_buffers,
+            "_vct_buffers",
             "Polygon",
-            flag_clip=False,
+            "vct_buffers",
+            init_subcatchments=True,
+            ensure_internal_id=False,
         )
-        self._attach_buffer_subcatchments_plot(vct_buffers)
-        shutil.rmtree(buffer_dir, ignore_errors=True)
-        self._auto_cleanup_postprocessing_shapefiles()
-
-        return vct_subcatchments
+        return vct_buffers
 
     def _add_river_overlay(self, ax, river_color="#1f78b4"):
         """Plot river raster cells as a fixed-color overlay.
@@ -1561,7 +1724,7 @@ class PostProcess(Factory):
         self,
         vector_obj,
         default_kwargs,
-        title,
+        title=None,
         ax=None,
         show_mask=True,
         show_river=True,
@@ -1585,8 +1748,8 @@ class PostProcess(Factory):
             Vector object with a ``geodata`` GeoDataFrame attribute.
         default_kwargs : dict
             Default plot keyword arguments by geometry type.
-        title : str
-            Plot title.
+        title : str, optional
+            Plot title. If ``None``, no title is drawn.
         ax : matplotlib.axes.Axes, optional
             Axes to plot on. If ``None``, a new figure/axes is created.
         show_mask : bool, default True
@@ -1653,8 +1816,9 @@ class PostProcess(Factory):
             plot_kwargs["ax"] = ax
             gdf_plot = gdf
             if "column" in plot_kwargs:
+                gdf_plot = _replace_infinite_values(gdf, plot_kwargs["column"])
                 # Draw low values first and high values last (on top).
-                gdf_plot = gdf.sort_values(
+                gdf_plot = gdf_plot.sort_values(
                     by=plot_kwargs["column"],
                     ascending=True,
                     na_position="first",
@@ -1678,11 +1842,12 @@ class PostProcess(Factory):
             )
 
         ax.set_aspect("equal")
-        ax.set_title(title)
+        if title is not None:
+            ax.set_title(title)
         plt.tight_layout()
         return ax
 
-    def _attach_vector_plot(self, vector_obj, title="Vector"):
+    def _attach_vector_plot(self, vector_obj):
         """Attach a context-aware ``plot`` method to a vector object.
 
         The injected plotting helper overlays the catchment mask and river network,
@@ -1690,25 +1855,24 @@ class PostProcess(Factory):
         coloring, and labels vector features.
 
         Line, point, and polygon geometries are rendered using GeoPandas plotting
-        with the same options interface.
+        with the same options interface. The attached ``plot()`` takes an
+        optional ``title``; without it, no title is drawn.
 
         Parameters
         ----------
         vector_obj : object
             Vector-like object that exposes a ``geodata`` GeoDataFrame.
-        title : str, optional
-            Plot title used by the attached helper, by default ``"Vector"``.
         """
         if vector_obj is None:
             return
 
         default_kwargs = self._default_vector_plot_kwargs(vector_obj)
 
-        def plot(ax=None, title=title, **kwargs):
+        def plot(ax=None, title=None, **kwargs):
             return self._plot_attached_vector(
                 vector_obj,
                 default_kwargs,
-                title,
+                title=title,
                 ax=ax,
                 **kwargs,
             )
@@ -1821,7 +1985,10 @@ class PostProcess(Factory):
         if column is not None and column in subcatchments_obj.geodata.columns:
             plot_kwargs["column"] = column
         plot_kwargs.update(kwargs)
-        subcatchments_obj.geodata.plot(**plot_kwargs)
+        gdf_plot = subcatchments_obj.geodata
+        if "column" in plot_kwargs:
+            gdf_plot = _replace_infinite_values(gdf_plot, plot_kwargs["column"])
+        gdf_plot.plot(**plot_kwargs)
 
         if show_river:
             self._add_river_overlay(ax, river_color=river_color)
@@ -1900,7 +2067,10 @@ class PostProcess(Factory):
     def _get_buffers_overlay_vector(self):
         """Return a polygon vector object for plotting buffers overlay."""
         if self._vct_buffers is None:
-            msg = "No buffers vector available. Call 'add_buffers()' first."
+            msg = (
+                "No buffers vector available. Call "
+                "'vectorize_modelinput_buffers()' first."
+            )
             raise ValueError(msg)
         return self.vct_buffers
 
@@ -1915,7 +2085,7 @@ class PostProcess(Factory):
         alpha=0.6,
         edgecolor="white",
         linewidth=0.5,
-        title="Subcatchments",
+        title=None,
         overlay_obj=None,
         overlay_kwargs=None,
         **kwargs,
@@ -1942,8 +2112,8 @@ class PostProcess(Factory):
             Edge color of subcatchment polygons.
         linewidth : float, default 0.5
             Line width of subcatchment edges.
-        title : str, default "Subcatchments"
-            Plot title.
+        title : str, optional
+            Plot title. If ``None``, no title is drawn.
         overlay_obj : object, optional
             Optional overlay vector object to plot on top.
         overlay_kwargs : dict, optional
@@ -1994,7 +2164,8 @@ class PostProcess(Factory):
             )
 
         ax.set_aspect("equal")
-        ax.set_title(title)
+        if title is not None:
+            ax.set_title(title)
         plt.tight_layout()
         return ax
 
@@ -2025,7 +2196,7 @@ class PostProcess(Factory):
             alpha=0.6,
             edgecolor="white",
             linewidth=0.5,
-            title="Catchment mask + rivers + buffer subcatchments",
+            title=None,
             **kwargs,
         ):
             from types import SimpleNamespace
@@ -2033,10 +2204,10 @@ class PostProcess(Factory):
             subcatchments_for_plot = subcatchments_obj
             if hide_largest and len(subcatchments_obj.geodata) > 1:
                 gdf_plot = subcatchments_obj.geodata.copy()
-                if "AREA_HA" in gdf_plot.columns:
-                    areas = gdf_plot["AREA_HA"]
+                if "area" in gdf_plot.columns:
+                    areas = gdf_plot["area"]
                 else:
-                    areas = gdf_plot.geometry.area / 10000.0
+                    areas = gdf_plot.geometry.area
                 gdf_plot = gdf_plot.loc[areas < areas.max()].copy()
                 if not gdf_plot.empty:
                     subcatchments_for_plot = SimpleNamespace(geodata=gdf_plot)
@@ -2156,165 +2327,6 @@ class PostProcess(Factory):
 
         return target_vector_obj, target_name, parent_property_name
 
-    def _register_dummy_point_on_self(
-        self,
-        parent_property_name,
-        point_id,
-        vct_point,
-    ):
-        """Register a one-point dummy vector as a property on self.
-
-        Parameters
-        ----------
-        parent_property_name : str or None
-            Parent property name (e.g. ``"vct_poi"``,
-            ``"vct_priority_points"``). Used to construct the attribute name.
-        point_id : int
-            ID of the point.
-        vct_point : object
-            Vector object for the single point.
-
-        Returns
-        -------
-        str
-            Attribute name under which the vector was registered.
-        """
-        parent_name = parent_property_name or "points"
-        attr_name = f"vct_point_{parent_name}_{int(point_id)}"
-        setattr(self, attr_name, vct_point)
-        self._vct_point = vct_point
-        self._vct_points_dummy[attr_name] = vct_point
-        return attr_name
-
-    def _cleanup_dummy_point_properties(self, attr_names=None):
-        """Remove temporary one-point dummy vector attributes from self.
-
-        Parameters
-        ----------
-        attr_names : list of str, optional
-            Attribute names to remove. If ``None``, all dummy point
-            attributes are removed.
-        """
-        if attr_names is None:
-            attr_names = list(self._vct_points_dummy.keys())
-
-        for attr_name in attr_names:
-            if hasattr(self, attr_name):
-                delattr(self, attr_name)
-            self._vct_points_dummy.pop(attr_name, None)
-
-        self._vct_point = None
-
-    def _aggregate_dummy_point_subcatchments(
-        self,
-        points_vector_obj,
-        target_name,
-        tag,
-        point_vectors=None,
-        output_dir=None,
-    ):
-        """Aggregate individual point subcatchments and attach to parent points.
-
-        Parameters
-        ----------
-        points_vector_obj : object
-            Parent point vector object.
-        target_name : str
-            Name of the target used for output file naming.
-        tag : str
-            Output tag for file naming.
-        point_vectors : list of object, optional
-            Individual point vector objects with subcatchments. If ``None``,
-            retrieves from ``points_vector_obj.vct_points_individual``.
-        output_dir : str or pathlib.Path, optional
-            Directory for aggregated output. If ``None``, uses
-            ``postprocessing_folder``.
-
-        Returns
-        -------
-        pathlib.Path
-            Path to the aggregated subcatchments vector.
-
-        Raises
-        ------
-        ValueError
-            If no dummy point vectors or subcatchments are available.
-        """
-        if point_vectors is None:
-            point_vectors = getattr(points_vector_obj, "vct_points_individual", [])
-
-        if not point_vectors:
-            msg = "No dummy point vectors available to aggregate subcatchments."
-            raise ValueError(msg)
-
-        subcatchment_gdfs = []
-        for vct_point in point_vectors:
-            if getattr(vct_point, "vct_subcatchments", None) is None:
-                continue
-            gdf_point_sub = vct_point.vct_subcatchments.geodata.copy()
-            point_id = getattr(vct_point, "point_id", None)
-            if point_id is None:
-                point_id_column = infer_id_column(vct_point.geodata, required=True)
-                point_id = int(vct_point.geodata.iloc[0][point_id_column])
-
-            # Persist a stable coupling key between point and subcatchment.
-            gdf_point_sub["id"] = int(point_id)
-            gdf_point_sub = gdf_point_sub.drop(
-                columns=[
-                    c for c in ["target_id", "VALUE"] if c in gdf_point_sub.columns
-                ]
-            )
-            subcatchment_gdfs.append(gdf_point_sub)
-
-        if not subcatchment_gdfs:
-            msg = "No subcatchments found on dummy point vectors to aggregate."
-            raise ValueError(msg)
-
-        gdf_subcatchments = gpd.GeoDataFrame(
-            pd.concat(subcatchment_gdfs, ignore_index=True),
-            geometry="geometry",
-            crs=subcatchment_gdfs[0].crs,
-        )
-
-        # One target id can produce multiple polygon parts; dissolve by id so
-        # each target appears only once in the coupled subcatchments vector.
-        dissolve_column = "id"
-        if dissolve_column in gdf_subcatchments.columns:
-            gdf_subcatchments = gdf_subcatchments.dissolve(
-                by=dissolve_column,
-                as_index=False,
-            )
-
-        out_dir = output_dir or self.postprocessing_folder
-        vct_subcatchments = out_dir / f"{target_name}_{tag}.shp"
-        delete_vector(vct_subcatchments)
-        gdf_subcatchments.to_file(vct_subcatchments, spatial_index="YES")
-
-        points_vector_obj.vct_subcatchments = self.vector_factory(
-            Path(vct_subcatchments),
-            "Polygon",
-            flag_clip=False,
-        )
-        self._attach_subcatchments_plot(points_vector_obj)
-
-        # Keep only the aggregated subcatchments output: remove per-point
-        # individual subcatchment shapefiles created during delineation.
-        for vct_point in point_vectors:
-            sub_obj = getattr(vct_point, "vct_subcatchments", None)
-            if sub_obj is None or not hasattr(sub_obj, "file_path"):
-                continue
-            delete_vector(Path(sub_obj.file_path))
-            vct_point.vct_subcatchments = None
-
-        # Remove stale individual subcatchment outputs from previous runs,
-        # while keeping the aggregated result.
-        self._remove_individual_subcatchment_shapefiles(
-            out_dir,
-            keep_paths=[vct_subcatchments],
-        )
-
-        return vct_subcatchments
-
     def _attach_subcatchments_plot(self, points_vector_obj):
         """Attach a convenience ``plot()`` to the coupled subcatchments vector.
 
@@ -2338,7 +2350,7 @@ class PostProcess(Factory):
             alpha=0.6,
             edgecolor="white",
             linewidth=0.5,
-            title="Catchment mask + rivers + POI subcatchments",
+            title=None,
             **kwargs,
         ):
             overlay_kwargs = {
@@ -2372,392 +2384,278 @@ class PostProcess(Factory):
 
         subcatchments_obj.plot = plot
 
-    def _remove_individual_subcatchment_shapefiles(self, folder, keep_paths=None):
-        """Remove individual ``subcatchments_*.shp`` files in a folder.
+    def _delineate_target_ids(self, arr_target_ids, routing_table, individually=True):
+        """Delineate the subcatchments draining to target pixels.
+
+        The subcatchments are delineated with SAGA-GIS (see
+        :func:`pywatemsedem.io.modeloutput.define_subcatchments_saga`) on the
+        given routing table. Subcatchments delineated individually are cached
+        per routing table (and its modification time) and target pixels, so
+        delineating the same target again (e.g. the priority points, see
+        :meth:`identify_priority_areas`) does not run SAGA-GIS again.
 
         Parameters
         ----------
-        folder : str or pathlib.Path
-            Folder path to search for subcatchment shapefiles.
-        keep_paths : list of str or pathlib.Path, optional
-            File paths to preserve (not delete).
-        """
-        folder = Path(folder)
-        if not folder.exists():
-            return
-
-        keep_resolved = set()
-        if keep_paths is not None:
-            for keep in keep_paths:
-                if keep is None:
-                    continue
-                try:
-                    keep_resolved.add(Path(keep).resolve())
-                except Exception:
-                    continue
-
-        for shp in folder.glob("subcatchments_*.shp"):
-            shp_resolved = shp.resolve()
-            if shp_resolved in keep_resolved:
-                continue
-            delete_vector(shp)
-
-    def _collect_notebook_vector_paths(self):
-        """Collect active vector paths that are typically shown in notebooks."""
-        postproc_root = self.postprocessing_folder.resolve()
-
-        def _as_path(vector_obj):
-            if vector_obj is None or not hasattr(vector_obj, "file_path"):
-                return None
-            try:
-                p = Path(vector_obj.file_path).resolve()
-            except Exception:
-                return None
-            return p
-
-        keep_paths = set()
-        top_level_vectors = [
-            self._vct_routing,
-            self._vct_routing_missing,
-            self._vct_routing_non_river,
-            self._vct_routing_river,
-            self._vct_sedi_export,
-            self._vct_sewer_in,
-            self._vct_sinks,
-            self._vct_grass_strips,
-            self._vct_poi,
-            self._vct_buffers,
-            self._vct_priority_points,
-            self._vct_priority_subcatchments,
-        ]
-
-        for vector_obj in top_level_vectors:
-            p = _as_path(vector_obj)
-            if (
-                p is not None
-                and p.suffix.lower() == ".shp"
-                and postproc_root in p.parents
-            ):
-                keep_paths.add(p)
-
-            if vector_obj is not None and hasattr(vector_obj, "vct_subcatchments"):
-                p_sub = _as_path(getattr(vector_obj, "vct_subcatchments", None))
-                if (
-                    p_sub is not None
-                    and p_sub.suffix.lower() == ".shp"
-                    and postproc_root in p_sub.parents
-                ):
-                    keep_paths.add(p_sub)
-
-        return keep_paths
-
-    def _auto_cleanup_postprocessing_shapefiles(self):
-        """Run automatic postprocessing shapefile cleanup when enabled."""
-        if not getattr(self, "auto_cleanup_postprocessing_shapefiles", False):
-            return
-
-        try:
-            self.cleanup_postprocessing_shapefiles(
-                dry_run=False,
-                include_subfolders=True,
-            )
-        except Exception as exc:
-            logger.warning(
-                "Automatic postprocessing cleanup skipped due to error: %s",
-                exc,
-            )
-
-    def _make_dummy_point_vector(
-        self,
-        points_vector_obj,
-        point_index,
-        id_column,
-        tag,
-        output_dir=None,
-    ):
-        """Create a one-point vector object used for single-point delineation.
-
-        Parameters
-        ----------
-        points_vector_obj : object
-            Source point vector object.
-        point_index : int
-            Index of the point to extract.
-        id_column : str
-            Column name containing point ids.
-        tag : str
-            Output tag for file naming.
-        output_dir : str or pathlib.Path, optional
-            Directory for output. If ``None``, uses ``postprocessing_folder``.
+        arr_target_ids: numpy.ndarray
+            Target id per pixel of the model grid. Only pixels with a positive
+            id are targets, a target can consist of multiple pixels.
+        routing_table: pathlib.Path
+            Routing table to delineate with (e.g. ``routing_non_river``).
+        individually: bool, default True
+            If True, the subcatchment of every target is delineated separately,
+            i.e. the full upstream area of the target, independent of the
+            other targets. Subcatchments can be nested. If False, all
+            subcatchments are delineated at once and every pixel belongs to
+            the first target it drains to, i.e. the direct drainage area of
+            the target. Subcatchments do not overlap.
 
         Returns
         -------
-        object
-            Vector object for a single point with ``point_id`` and
-            ``vct_subcatchments`` attributes.
+        gdf_subcatchments: geopandas.GeoDataFrame
+            One (multi)polygon per target with an ``id`` column (target id).
+        masks: dict
+            Boolean array per target id, True for the pixels of the
+            subcatchment of the target.
         """
-        gdf_point = points_vector_obj.geodata.iloc[[point_index]].copy()
-        point_id = int(gdf_point.iloc[0][id_column])
-
-        output_root = output_dir or self.postprocessing_folder
-        tempfolder = output_root / "point_targets"
-        tempfolder.mkdir(parents=True, exist_ok=True)
-
-        point_name = Path(points_vector_obj.file_path).stem
-        point_path = tempfolder / f"{point_name}_{tag}_point_{point_id}.shp"
-        delete_vector(point_path)
-        gdf_point.to_file(point_path, spatial_index="YES")
-
-        vct_point = self.vector_factory(
-            point_path,
-            "Point",
-            flag_clip=False,
-        )
-        vct_point.ensure_id_column()
-        vct_point.vct_subcatchments = None
-        vct_point.point_id = point_id
-
-        return vct_point
-
-    def identify_subcatchment(
-        self,
-        target_input,
-        id_column=None,
-        tag="subcatchment_to_target",
-        output_dir=None,
-        routing_table=None,
-    ):
-        """Identify one subcatchment draining to one point target.
-
-        Parameters
-        ----------
-        target_input: str, pathlib.Path or vector object
-            Point vector input that must contain exactly one point.
-            A ``vct_*`` property name is supported as well.
-        id_column: str, optional
-            Field name in the point vector containing the target id.
-        tag: str, default "subcatchment_to_target"
-            Output tag used for naming intermediate and output files.
-        output_dir: str or pathlib.Path, optional
-            Output directory. If ``None``, uses ``postprocessing_folder``.
-        routing_table: str or pathlib.Path, optional
-            Routing table to delineate with. If ``None``, uses
-            ``routing_non_river``.
-
-        Returns
-        -------
-        pathlib.Path
-            Path to ``vct_subcatchments``.
-        """
-        if routing_table is not None:
-            routing_nonriver = Path(routing_table)
-        else:
-            routing_nonriver = self.routing_non_river.file_path
-            if not routing_nonriver.exists():
-                self.remove_river_routing()
-
-        target_vector_obj, target_name, _ = self._resolve_point_vector_target(
-            target_input
-        )
-        target_id_column = infer_id_column(
-            target_vector_obj.geodata, requested=id_column, required=True
-        )
-
-        if len(target_vector_obj.geodata) != 1:
-            msg = (
-                "'identify_subcatchment' expects exactly one point. "
-                "Use 'identify_subcatchments' for point collections."
-            )
+        nodata = self.rp.nodata
+        arr_target_ids = np.asarray(arr_target_ids, dtype=np.float64)
+        valid = np.isfinite(arr_target_ids) & (arr_target_ids > 0)
+        if not pd.isna(nodata):
+            valid &= arr_target_ids != nodata
+        target_ids = np.unique(arr_target_ids[valid]).astype(np.int64)
+        if target_ids.size == 0:
+            msg = "No targets (positive ids) found to delineate subcatchments for."
             raise ValueError(msg)
 
-        out_dir = output_dir or self.postprocessing_folder
+        routing_table = Path(routing_table)
+        routing_key = (str(routing_table.resolve()), routing_table.stat().st_mtime_ns)
+        # geometry and flat pixel indices of the subcatchment per target id
+        subcatchments = {}
+        groups = []
+        for i in target_ids if individually else []:
+            key = (*routing_key, *np.flatnonzero(valid & (arr_target_ids == i)))
+            if key in self._subcatchment_cache:
+                subcatchments[int(i)] = self._subcatchment_cache[key]
+            else:
+                groups.append(([i], key))
+        if not individually:
+            groups.append((target_ids, None))
 
-        arr_target_ids = target_vector_obj.rasterize(
-            self.modelinput.compositelanduse.file_path,
-            self.epsg,
-            col=target_id_column,
-            dtype_raster="integer",
-            nodata=self.rp.nodata,
-            gdal=False,
-        )
-        rst_target_ids = out_dir / f"{target_name}_{tag}_ids.rst"
-        write_arr_as_rst(
-            arr_target_ids,
-            rst_target_ids,
-            np.int32,
-            self.rp.rasterio_profile,
-        )
+        with tempfile.TemporaryDirectory(dir=self.postprocessing_folder) as workdir:
+            workdir = Path(workdir)
+            for ids, key in groups:
+                tag = str(ids[0]) if individually else "all"
+                arr_targets = np.where(
+                    valid & np.isin(arr_target_ids, ids), arr_target_ids, nodata
+                ).astype(np.float32)
+                rst_targets = workdir / f"targets_{tag}.rst"
+                write_arr_as_rst(
+                    arr_targets, rst_targets, np.float32, self.rp.rasterio_profile
+                )
+                rst_subcatchments, vct_subcatchments = define_subcatchments_saga(
+                    rst_targets, routing_table, workdir, self.rp.gdal_profile, tag=tag
+                )
+                gdf = gpd.read_file(vct_subcatchments)
+                arr_subcatchments, _ = load_raster(rst_subcatchments)
+                for i in ids:
+                    # one target can produce multiple polygon parts
+                    subcatchments[int(i)] = (
+                        gdf.loc[gdf["VALUE"] == i].union_all(),
+                        np.flatnonzero(arr_subcatchments == i),
+                    )
+                if key is not None:
+                    self._subcatchment_cache[key] = subcatchments[int(ids[0])]
 
-        _, vct_subcatchments = _identify_subcatchments_to_target_ids(
-            rst_target_ids,
-            routing_nonriver,
-            out_dir,
-            self.rp,
-            tag=tag,
+        ids = sorted(subcatchments)
+        gdf_subcatchments = gpd.GeoDataFrame(
+            {"id": np.array(ids, dtype=np.int64)},
+            geometry=[subcatchments[i][0] for i in ids],
+            crs=self.rp.gdal_profile["epsg"],
         )
-
-        target_vector_obj.vct_subcatchments = self.vector_factory(
-            Path(vct_subcatchments),
-            "Polygon",
-            flag_clip=False,
-        )
-        point_id = int(target_vector_obj.geodata.iloc[0][target_id_column])
-        gdf_subcatchments = target_vector_obj.vct_subcatchments.geodata.copy()
-        gdf_subcatchments["id"] = point_id
-        gdf_subcatchments = gdf_subcatchments.drop(
-            columns=[
-                c for c in ["target_id", "VALUE"] if c in gdf_subcatchments.columns
-            ]
-        )
-        delete_vector(Path(vct_subcatchments))
-        gdf_subcatchments.to_file(vct_subcatchments, spatial_index="YES")
-        target_vector_obj.vct_subcatchments = self.vector_factory(
-            Path(vct_subcatchments),
-            "Polygon",
-            flag_clip=False,
-        )
-        self._attach_subcatchments_plot(target_vector_obj)
-
-        return vct_subcatchments
+        masks = {}
+        for i in ids:
+            mask = np.zeros(arr_target_ids.shape, dtype=bool)
+            mask.flat[subcatchments[i][1]] = True
+            masks[i] = mask
+        return gdf_subcatchments, masks
 
     def identify_subcatchments(
         self,
         target_input,
-        target_type="points",
+        individually=True,
         id_column=None,
         routing_table=None,
-        cleanup_workspace=True,
     ):
-        """Identify subcatchments draining to point targets.
+        """Identify the subcatchments draining to points.
 
         Parameters
         ----------
         target_input: str, pathlib.Path or vector object
             Point vector input. Preferred usage is a ``vct_*`` property name,
-            for example ``"vct_poi"`` or ``"vct_priority_points"``.
-        target_type: str, default "points"
-            Legacy argument retained for compatibility. Only ``"points"`` is
-            supported in this method.
+            for example ``"vct_poi"`` or ``"vct_priority_points"``. For
+            ``"vct_buffers"``, the points are the buffer outlet pixels of
+            ``self.modelinput.buffers``.
+        individually: bool, default True
+            If True, the subcatchment of every point is its full upstream area,
+            independent of the other points, so subcatchments can be nested
+            (e.g. POI). If False, the subcatchment of every point is its direct
+            drainage area, i.e. every pixel belongs to the first point it
+            drains to, so subcatchments do not overlap (e.g. buffers). See
+            :meth:`_delineate_target_ids`.
         id_column: str, optional
-            Field name in point vector used as subcatchment id.
+            Field name in point vector used as subcatchment id. Not used for
+            ``"vct_buffers"``, where the buffer id is the subcatchment id.
         routing_table: str or pathlib.Path, optional
             Routing table to delineate with. If ``None``, uses
             ``routing_non_river``.
-        cleanup_workspace: bool, default True
-            If ``True``, move the final aggregated subcatchments to the main
-            postprocessing folder and delete the per-workflow working
-            subfolder (holding intermediate delineation files) once done.
-            Set to ``False`` when calling repeatedly against the same
-            workspace, handling a single final cleanup yourself instead.
 
         Returns
         -------
         pathlib.Path
             Path to ``vct_subcatchments``, named
-            ``<points vector stem>_subcatchments.shp``.
+            ``<vector stem>_subcatchments.shp``, also attached to the vector
+            object as ``vct_subcatchments``.
 
         Notes
         -----
-        This method is the multi-point orchestrator and creates a one-point
-        dummy vector per input point. Each dummy point receives its own
-        ``vct_subcatchments`` attribute. All individual
-        subcatchments are then aggregated and attached to the input points
-        vector object as ``vct_subcatchments``.
+        Every subcatchment holds its sediment balance (see
+        :meth:`calculate_sediment_balance`), computed on the pixels of the
+        subcatchment:
+
+        - *id* (int): point id
+        - *area* (float): area of the subcatchment (m²)
+        - *npixels* (int): number of pixels of the subcatchment
+        - *sedi_in* (float): sediment flowing into the subcatchment from
+          pixels outside it (kg), e.g. pixels routing part of their sediment
+          to a second target in the subcatchment
+        - *sedi_out* (float): sediment flowing out of the subcatchment (kg),
+          i.e. the sediment delivered to the point
+        - *sdout_ha* (float): ``sedi_out`` per hectare subcatchment (ton/ha)
+        - *sedi_exp* (float): sediment exported to the river in the
+          subcatchment (kg)
+        - *sewer_in* (float): sediment entering the sewer in the subcatchment
+          (kg)
+        - *erosion*, *deposition* (float): netto erosion and deposition of the
+          subcatchment (kg)
+        - *gross_eros*, *gross_depo* (float): sum of the erosion and deposition
+          of all pixels in the subcatchment (kg)
+
+        The estimated sediment trapping efficiency is not included, as it is
+        not meaningful for a subcatchment. With ``individually=False``, the
+        subcatchment of a point only holds its direct drainage area, so
+        ``sedi_in`` includes the sediment flowing in from the subcatchments of
+        the upstream points.
         """
-        target_type_key = str(target_type).strip().lower()
-        if target_type_key != "points":
-            msg = (
-                "'identify_subcatchments' now only supports point targets. "
-                "Use 'identify_subcatchments_to_buffers' for buffer-based flow."
-            )
-            raise ValueError(msg)
+        if routing_table is None:
+            routing_table = self.routing_non_river.file_path
+            if not routing_table.exists():
+                self.remove_river_routing()
 
-        # Only used to name intermediate/per-point staging files (which live
-        # in a working subfolder removed at the end); irrelevant to callers.
-        tag = "subcatchments_to_targets"
-
-        points_vector_obj, target_name, parent_property_name = (
-            self._resolve_point_vector_target(target_input)
-        )
-        output_dir = self._point_target_output_dir(parent_property_name)
-        target_id_column = infer_id_column(
-            points_vector_obj.geodata, requested=id_column, required=True
-        )
-
-        if len(points_vector_obj.geodata) == 1:
-            self.identify_subcatchment(
-                points_vector_obj,
-                id_column=target_id_column,
-                tag=tag,
-                output_dir=output_dir,
-                routing_table=routing_table,
+        if target_input == "vct_buffers":
+            vector_obj = self.vct_buffers
+            # WaTEM/SEDEM buffer maps encode the buffer body as id + 2^14 and
+            # the outlet pixels as id, only the outlets are targets.
+            arr_buffers = self.modelinput.buffers.arr.astype(np.int64)
+            arr_target_ids = np.where(
+                (arr_buffers > 0) & (arr_buffers <= 2**14), arr_buffers, 0
             )
         else:
-            point_vectors = []
-            registered_dummy_attrs = []
-
-            try:
-                for point_index in range(len(points_vector_obj.geodata)):
-                    vct_point = self._make_dummy_point_vector(
-                        points_vector_obj,
-                        point_index,
-                        target_id_column,
-                        tag,
-                        output_dir=output_dir,
-                    )
-                    point_id = int(vct_point.geodata.iloc[0][target_id_column])
-                    point_tag = f"{tag}_{point_id}"
-
-                    self.identify_subcatchment(
-                        vct_point,
-                        id_column=target_id_column,
-                        tag=point_tag,
-                        output_dir=output_dir,
-                        routing_table=routing_table,
-                    )
-
-                    attr_name = self._register_dummy_point_on_self(
-                        parent_property_name,
-                        point_id,
-                        vct_point,
-                    )
-                    registered_dummy_attrs.append(attr_name)
-                    point_vectors.append(vct_point)
-
-                points_vector_obj.vct_points_individual = point_vectors
-                self._aggregate_dummy_point_subcatchments(
-                    points_vector_obj,
-                    target_name,
-                    tag,
-                    point_vectors=point_vectors,
-                    output_dir=output_dir,
+            vector_obj, _, _ = self._resolve_point_vector_target(target_input)
+            id_column = infer_id_column(vector_obj.geodata, id_column, required=True)
+            arr_target_ids = vector_obj.rasterize(
+                self.modelinput.compositelanduse.file_path,
+                self.epsg,
+                col=id_column,
+                dtype_raster="integer",
+                nodata=self.rp.nodata,
+                gdal=False,
+            )
+            point_ids = vector_obj.geodata[id_column].astype(np.int64)
+            missing = set(point_ids) - set(np.unique(arr_target_ids).astype(np.int64))
+            if missing:
+                msg = (
+                    f"Points with id {sorted(missing)} are outside the model domain "
+                    "or share a model pixel with another point, no subcatchment "
+                    "can be delineated for them."
                 )
+                raise ValueError(msg)
 
-                self._auto_cleanup_postprocessing_shapefiles()
-            finally:
-                self._cleanup_dummy_point_properties(registered_dummy_attrs)
-
-        # The subcatchments vector is always named after its points vector,
-        # regardless of `tag` (which only affects intermediate file names).
-        subcatchments_name = (
-            f"{Path(points_vector_obj.file_path).stem}_subcatchments.shp"
+        gdf_subcatchments, masks = self._delineate_target_ids(
+            arr_target_ids, Path(routing_table), individually=individually
         )
-        target_dir = self.postprocessing_folder if cleanup_workspace else output_dir
-        points_vector_obj.vct_subcatchments.relocate(
-            target_dir, filename=subcatchments_name
+        gdf_subcatchments = gdf_subcatchments.merge(
+            self._subcatchment_sediment_balance(masks, individually),
+            on="id",
+            how="left",
         )
-        self._attach_subcatchments_plot(points_vector_obj)
 
-        if cleanup_workspace:
-            if output_dir.resolve() != self.postprocessing_folder.resolve():
-                shutil.rmtree(output_dir, ignore_errors=True)
-            else:
-                # Ad hoc (non-`vct_*`) input: the result already lives in
-                # the main folder, but multi-point delineation may still
-                # have staged per-point dummy vectors under it.
-                shutil.rmtree(output_dir / "point_targets", ignore_errors=True)
+        vct_subcatchments = (
+            self.postprocessing_folder
+            / f"{Path(vector_obj.file_path).stem}_subcatchments.shp"
+        )
+        delete_vector(vct_subcatchments)
+        gdf_subcatchments.to_file(vct_subcatchments, spatial_index="YES")
+        vector_obj.vct_subcatchments = self.vector_factory(
+            vct_subcatchments, "Polygon", flag_clip=False
+        )
+        if target_input == "vct_buffers":
+            self._attach_buffer_subcatchments_plot(vector_obj)
+        else:
+            self._attach_subcatchments_plot(vector_obj)
 
-        return points_vector_obj.vct_subcatchments.file_path
+        return vct_subcatchments
+
+    def _subcatchment_sediment_balance(self, masks, individually):
+        """Compute the sediment balance per subcatchment.
+
+        See :meth:`identify_subcatchments` for the columns.
+
+        Parameters
+        ----------
+        masks: dict
+            Boolean array per subcatchment id, see
+            :meth:`_delineate_target_ids`.
+        individually: bool
+            If True, subcatchments can be nested, so the balance is computed
+            per subcatchment. If False, subcatchments do not overlap, so the
+            balance is computed for all subcatchments at once.
+
+        Returns
+        -------
+        df_balance: pandas.DataFrame
+            One row per subcatchment.
+        """
+        shape = next(iter(masks.values())).shape
+        if individually:
+            groups = [{i: mask} for i, mask in masks.items()]
+        else:
+            groups = [masks]
+        lst_df = []
+        for group in groups:
+            arr_ids = np.zeros(shape, dtype=np.int64)
+            for i, mask in group.items():
+                arr_ids[mask] = i
+            lst_df.append(self._sediment_balance(arr_ids, arr_ids > 0))
+        df_balance = pd.concat(lst_df, ignore_index=True)
+        df_balance["sdout_ha"] = (df_balance["sedi_out"] / 1000) / (
+            df_balance["area"] / 10000
+        )
+        return df_balance[
+            [
+                "id",
+                "area",
+                "npixels",
+                "sedi_in",
+                "sedi_out",
+                "sdout_ha",
+                "sedi_exp",
+                "sewer_in",
+                "erosion",
+                "deposition",
+                "gross_eros",
+                "gross_depo",
+            ]
+        ]
 
     def _select_priority_subcatchment_raster(self, source):
         """Return raster array used to identify priority subcatchments.
@@ -2896,45 +2794,45 @@ class PostProcess(Factory):
         Algorithm to identify priority areas:
 
         1. Load source raster as an array.
-        2. Identify the pixel with the highest remaining source value (on
-           ties, the first in row-major order; the other tied pixels are
-           picked in later rounds, unless claimed in the meantime).
-        3. Delineate the subcatchment draining to that pixel.
-        4. Set all source values within that subcatchment to no_value, so it
-           cannot be picked again.
+        2. Identify the pixel(s) with the highest remaining source value (all
+           pixels tying on that value are picked in the same round).
+        3. Identify the subcatchment draining to every picked pixel.
+        4. Set all source values within these subcatchments to no_value, so
+           they cannot be picked again.
         5. Repeat 2-4 until no valid source cells remain, or until
            ``approach`` says to stop:
 
-           - "n": stop once ``nmax`` priorities are found (and no pixels
-             tied with the last pick remain, see below).
-           - "percentage": stop once ``cumperc`` (see below) reaches
+           - "n": stop after ``nmax`` subcatchments.
+           - "percentage": stop once the cumulative selected load reaches
              ``threshold`` (%).
 
-        Subcatchments are delineated on ``routing_non_river``. Since routing
-        is single-direction (never dichotomous for this delineation), two
-        subcatchments can then only ever be disjoint or nested, never
-        partially overlapping.
+        Subcatchments are delineated on ``routing_non_river``. Sewer pixels
+        are not treated as sinks: only part of the sediment reaching a sewer
+        pixel enters the sewer, the rest is routed further downstream. Since
+        routing is single-direction (never dichotomous for this
+        delineation), two subcatchments can only ever be disjoint or nested,
+        never partially overlapping.
 
         Step 4 guarantees a later pixel never lies *inside* an earlier
         subcatchment, but it can lie *downstream* of one, making its
-        subcatchment the parent of the earlier one. This can only happen for
-        ``source="sedi_out"``: for ``"sedi_export"``/``"sedi_export +
-        sewer_in"`` priority subcatchments never nest. When it happens, the
-        nested (earlier) priorities are absorbed into the new one: only the
-        parent subcatchment is kept, attributed to whichever point -- its
-        own, or one of the absorbed ones -- has the highest ranking value
-        (ties broken by the most downstream point). Absorbed priorities do
-        not count towards ``nmax``. Since any pixel tied with the last pick
-        may still absorb earlier ones, approach "n" only stops once all tied
-        pixels are handled, keeping the top ``nmax`` should that overshoot.
+        subcatchment the parent of the earlier one's. This can happen for
+        every source: for ``"sedi_out"`` any pixel can lie downstream of
+        another, for ``"sedi_export + sewer_in"`` a sewer pixel can lie
+        downstream of another sewer pixel. Whenever one priority's
+        subcatchment (nearly) fully contains another's, only the parent
+        (outermost) subcatchment is kept, and it is re-attributed to
+        whichever point -- its own, or one of the ones absorbed into it --
+        has the highest ranking value (ties broken by the most downstream
+        point); that value is also what the final outputs are sorted on. See
+        :meth:`_drop_nested_priority_duplicates`. For approach "n", dropping
+        nested duplicates can leave fewer than ``nmax`` priorities, so steps
+        2-4 are repeated with a higher round count until ``nmax`` non-nested
+        priorities are found or no more valid source cells remain.
 
-        For approach "percentage", each round (after absorbing nested
-        priorities) the contribution ``perc`` (%) of every priority so far is
-        its picked source value (plus those of any absorbed priorities),
-        divided by the sum of all source values. ``cumperc`` is then
-        recomputed for all priorities so far as the running sum of ``perc``
-        from highest to lowest ``source_val``, and its total is checked
-        against ``threshold``.
+        For approach "percentage", the contribution ``perc`` (%) of every
+        priority is the source load within its (parent) subcatchment, divided
+        by the sum of all source values. ``cumperc`` is the running sum of
+        ``perc`` from highest to lowest ``source_val``.
 
         Outputs
         -------
@@ -2953,47 +2851,375 @@ class PostProcess(Factory):
         described above.
         """
         (
-            source_key,
+            _,
             approach_key,
             arr_priority,
             max_subcatchments,
             threshold_percentage,
         ) = self._resolve_priority_area_params(source, approach, nmax, threshold)
 
-        # `tempfolder` only ever holds intermediate delineation files.
-        tempfolder = self.postprocessing_folder / "priority_subcatchments"
-        shutil.rmtree(tempfolder, ignore_errors=True)
+        priority_routing_table = self.routing_non_river.file_path
         tempfolder = self._workflow_subdir("priority")
-        try:
-            priorities = _search_priority_subcatchments(
-                arr_priority,
-                self.rp,
-                self.routing_non_river.file_path,
-                tempfolder,
-                nmax=max_subcatchments,
-                threshold_percentage=threshold_percentage,
-            )
-        finally:
-            shutil.rmtree(tempfolder, ignore_errors=True)
+        valid = _priority_valid_mask(arr_priority, self.rp.nodata)
+        selection = {
+            "arr": arr_priority.copy(),
+            "arr_load": np.where(valid, arr_priority, 0.0).astype(np.float64),
+            "total": arr_priority[valid].sum(dtype=np.float64),
+            "cumulative": 0.0,
+            "rounds": 0,
+            "exhausted": False,
+            "points": [],
+        }
 
-        gdf_points, gdf_subcatchments = _priority_records_to_gdfs(
-            priorities, self.rp, self.epsg
+        nrounds = max_subcatchments
+        while True:
+            self._select_priority_points(
+                selection, priority_routing_table, nrounds, threshold_percentage
+            )
+            self._write_priority_points(selection, tempfolder)
+            # the subcatchments are already delineated (and cached) while
+            # selecting the points
+            self.identify_subcatchments(
+                "vct_priority_points",
+                individually=True,
+                id_column="id",
+                routing_table=priority_routing_table,
+            )
+            self._drop_nested_priority_duplicates("source_val")
+
+            if approach_key != "n":
+                break
+
+            survivor_count = len(self.vct_priority_points.geodata)
+            if survivor_count >= max_subcatchments or selection["exhausted"]:
+                # Either we have enough, or the search already exhausted all
+                # valid source cells and asking for more won't help.
+                break
+            # the selection rounds are deterministic, so continue the
+            # selection with extra rounds instead of starting over
+            nrounds = selection["rounds"] + max_subcatchments - survivor_count
+
+        if approach_key == "n":
+            # A round can still overshoot with several non-nested ties (e.g.
+            # parallel tributaries); keep only the top `nmax`.
+            self._trim_priority_points_to_nmax("source_val", max_subcatchments)
+
+        self._set_priority_load_columns(
+            selection["total"], percentage=approach_key == "percentage"
+        )
+        self._finalize_priority_outputs()
+
+        # `tempfolder` only ever holds intermediate files: everything
+        # meaningful has just been copied out to the main postprocessing
+        # folder by `_finalize_priority_outputs`.
+        shutil.rmtree(tempfolder, ignore_errors=True)
+
+    def _select_priority_points(
+        self, selection, routing_table, nrounds=None, threshold_percentage=None
+    ):
+        """Select priority points in rounds until a stopping criterion is reached.
+
+        Every round, the pixels with the highest remaining source value become
+        priority points (one point per pixel if several pixels tie), the
+        subcatchment of every point is delineated (see
+        :meth:`_delineate_target_ids`) and the source values within these
+        subcatchments are set to nodata, so they cannot be picked again. The
+        selection is updated in place, so it can be continued with a higher
+        ``nrounds``.
+
+        Parameters
+        ----------
+        selection: dict
+            Selection state, see :meth:`identify_priority_areas`.
+        routing_table: pathlib.Path
+            Routing table to delineate the subcatchments with.
+        nrounds: int, optional
+            Stop once ``nrounds`` rounds are done in total.
+        threshold_percentage: float, optional
+            Stop once the cumulative selected source load reaches this
+            percentage of the total source load.
+        """
+        nodata = self.rp.nodata
+        arr = selection["arr"]
+        while True:
+            if nrounds is not None and selection["rounds"] >= nrounds:
+                return
+            if threshold_percentage is not None and selection["rounds"] > 0:
+                total = selection["total"]
+                cumperc = 100 * selection["cumulative"] / total if total != 0 else 0
+                if cumperc >= threshold_percentage:
+                    return
+            valid = _priority_valid_mask(arr, nodata)
+            if not np.any(valid):
+                selection["exhausted"] = True
+                return
+
+            source_value = arr[valid].max()
+            rows, cols = np.where(valid & (arr == source_value))
+            first_id = len(selection["points"]) + 1
+            arr_target_ids = np.zeros(arr.shape, dtype=np.int64)
+            arr_target_ids[rows, cols] = np.arange(first_id, first_id + rows.size)
+            _, masks = self._delineate_target_ids(
+                arr_target_ids, routing_table, individually=True
+            )
+
+            # selected load of the round, overlap-safe on the raster cells
+            mask_round = np.logical_or.reduce(list(masks.values()))
+            selection["cumulative"] += arr[mask_round & valid].sum(dtype=np.float64)
+            arr[mask_round] = nodata
+
+            points = RasterMemory(arr_target_ids, self.rp).to_points(column="id")
+            points["source_val"] = source_value
+            # source load within the full subcatchment of every point: once
+            # nested subcatchments are dropped, the remaining subcatchments are
+            # disjoint and their loads add up to the cumulative selected load
+            points["load"] = [
+                selection["arr_load"][masks[i]].sum() for i in points["id"]
+            ]
+            columns = ["id", "source_val", "row", "col", "load", "geometry"]
+            selection["points"].extend(points[columns].to_dict("records"))
+            selection["rounds"] += 1
+
+    def _write_priority_points(self, selection, folder):
+        """Write the selected priority points and set them as ``vct_priority_points``.
+
+        Parameters
+        ----------
+        selection: dict
+            Selection state, see :meth:`_select_priority_points`.
+        folder: pathlib.Path
+            Folder to write the points to.
+        """
+        gdf_points = gpd.GeoDataFrame(
+            selection["points"], geometry="geometry", crs=self.epsg
         )
 
+        vct_points = folder / "priority_points.shp"
+        delete_vector(vct_points)
+        gdf_points.to_file(vct_points, spatial_index="YES")
+        self.vct_priority_points = vct_points
+
+    def _drop_nested_priority_duplicates(self, value_column):
+        """Drop priorities whose subcatchment is nested inside another's.
+
+        A priority's subcatchment can end up fully (or nearly) contained
+        within another priority's subcatchment. This is not limited to
+        pixels that tie on the exact same raster value: each priority's
+        subcatchment is delineated as its own, full upstream contributing
+        area, independent of what earlier or later search rounds already
+        claimed -- so a *later*-found (and therefore lower-value) priority
+        can perfectly well turn out to be hydrologically downstream of an
+        *earlier*-found one, making its subcatchment the parent of that
+        earlier one's.
+
+        For every family of nested subcatchments, only the outermost
+        (parent) one is kept; the rest are dropped. The kept subcatchment
+        is not attributed to whichever point it was originally found for:
+        it is re-attributed to whichever point -- its own, or one of the
+        ones absorbed into it -- has the highest ranking value, since that
+        is what actually justifies the priority (and is also the value the
+        final outputs are sorted on). Ties on that value are broken by
+        picking the most downstream of the tied points (largest own
+        subcatchment). Remaining points/subcatchments are renumbered 1..M
+        in decreasing priority order.
+
+        Parameters
+        ----------
+        value_column : str
+            Name of the column on ``self.vct_priority_points.geodata``
+            holding the raster value used to rank priorities.
+        """
+        points_obj = self.vct_priority_points
+        subcatchments_obj = getattr(points_obj, "vct_subcatchments", None)
+        if subcatchments_obj is None:
+            return
+
+        original_gdf_points = points_obj.geodata
+        gdf_sub = subcatchments_obj.geodata
+        if "id" not in gdf_sub.columns:
+            return
+
+        geom_by_id = gdf_sub.set_index("id").geometry
+        if len(geom_by_id) < 2:
+            return
+
+        # Largest subcatchment first: the most-downstream candidate.
+        ids_sorted = sorted(
+            geom_by_id.index, key=lambda i: geom_by_id[i].area, reverse=True
+        )
+
+        drop_ids = set()
+        parent_of = {}
+        kept = []
+        for cand_id in ids_sorted:
+            cand_geom = geom_by_id[cand_id]
+            container_id = next(
+                (
+                    keep_id
+                    for keep_id in kept
+                    if cand_geom.intersection(geom_by_id[keep_id]).area
+                    >= 0.98 * cand_geom.area
+                ),
+                None,
+            )
+            if container_id is not None:
+                drop_ids.add(cand_id)
+                parent_of[cand_id] = container_id
+            else:
+                kept.append(cand_id)
+
+        if not drop_ids:
+            return
+
+        # Re-attribute each surviving subcatchment to the highest-value
+        # point among itself and everything absorbed into it (ties broken
+        # by the most downstream, i.e. largest own subcatchment).
+        points_by_id = original_gdf_points.set_index("id", drop=False)
+        family = {keep_id: [keep_id] for keep_id in kept}
+        for dropped_id, keep_id in parent_of.items():
+            family[keep_id].append(dropped_id)
+
+        gdf_points = original_gdf_points[
+            original_gdf_points["id"].isin(kept)
+        ].set_index("id", drop=False)
+        for keep_id, member_ids in family.items():
+            member_values = points_by_id.loc[member_ids, value_column].astype(float)
+            tied_ids = member_values.index[member_values == member_values.max()]
+            best_id = max(tied_ids, key=lambda i: geom_by_id[i].area)
+            best_row = points_by_id.loc[best_id]
+            # the parent subcatchment keeps its own load, which includes the
+            # load of the subcatchments absorbed into it
+            for col in gdf_points.columns:
+                if col not in ["id", "load"]:
+                    gdf_points.loc[keep_id, col] = best_row[col]
+
+        gdf_points = gdf_points.sort_values(value_column, ascending=False).reset_index(
+            drop=True
+        )
+        self._sync_priority_subcatchments_and_renumber(gdf_points)
+
+    def _sync_priority_subcatchments_and_renumber(self, gdf_points):
+        """Persist a filtered/re-sorted priority-points selection.
+
+        Filters ``self.vct_priority_points.vct_subcatchments`` down to the
+        ids present in ``gdf_points``, renumbers both 1..N following
+        ``gdf_points``'s current row order, and writes the result back
+        in-memory.
+
+        Parameters
+        ----------
+        gdf_points : geopandas.GeoDataFrame
+            Final priority points, already filtered and sorted by priority
+            (highest first). Must still use the pre-renumbering ``id``
+            values.
+        """
+        points_obj = self.vct_priority_points
+        subcatchments_obj = getattr(points_obj, "vct_subcatchments", None)
+
+        id_remap = {old: new for new, old in enumerate(gdf_points["id"], start=1)}
+        gdf_points = gdf_points.copy()
+        gdf_points["id"] = gdf_points["id"].map(id_remap)
+        points_obj.geodata = gdf_points
+
+        if subcatchments_obj is not None:
+            gdf_sub = subcatchments_obj.geodata
+            gdf_sub = gdf_sub[gdf_sub["id"].isin(id_remap)].reset_index(drop=True)
+            gdf_sub["id"] = gdf_sub["id"].map(id_remap)
+            subcatchments_obj.geodata = gdf_sub
+
+    def _trim_priority_points_to_nmax(self, value_column, nmax):
+        """Keep only the top ``nmax`` priorities by selection value.
+
+        Used for approach "n": after dropping nested duplicates, the search
+        can still have found more independent (non-nested) priorities than
+        requested, e.g. several tied but non-nested pixels found in the
+        same round (parallel tributaries). Only the highest-ranked ``nmax``
+        are kept; the rest are dropped and the survivors are renumbered
+        1..nmax in decreasing priority order.
+
+        Parameters
+        ----------
+        value_column : str
+            Name of the column on ``self.vct_priority_points.geodata``
+            holding the raster value used to rank priorities.
+        nmax : int
+            Maximum number of priorities to keep.
+        """
+        gdf_points = self.vct_priority_points.geodata
+        if len(gdf_points) <= nmax:
+            return
+
+        gdf_points = gdf_points.sort_values(value_column, ascending=False).head(nmax)
+        self._sync_priority_subcatchments_and_renumber(gdf_points)
+
+    def _set_priority_load_columns(self, total_load, percentage=False):
+        """Replace the ``load`` of the priority points by ``perc`` and ``cumperc``.
+
+        ``perc`` is the load of a priority as percentage of ``total_load``,
+        ``cumperc`` the running sum of ``perc`` from highest to lowest
+        ``source_val``. Both are only added for approach "percentage"; the
+        ``load`` column itself is always dropped.
+
+        Parameters
+        ----------
+        total_load: float
+            Sum of all valid source values.
+        percentage: bool, default False
+            Add the ``perc`` and ``cumperc`` columns (approach "percentage").
+        """
+        points_obj = self.vct_priority_points
+        gdf_points = points_obj.geodata.sort_values(
+            ["source_val", "id"], ascending=[False, True]
+        ).reset_index(drop=True)
+        if percentage:
+            load = gdf_points["load"].astype(np.float64)
+            if total_load != 0:
+                gdf_points["perc"] = 100 * load / total_load
+            else:
+                gdf_points["perc"] = np.nan
+            gdf_points["cumperc"] = gdf_points["perc"].cumsum()
+        points_obj.geodata = gdf_points.drop(columns="load")
+
+    def _finalize_priority_outputs(self):
+        """Sort priority points/subcatchments by selection value and persist.
+
+        Every priority point carries the raster value that made it a priority
+        as ``source_val`` (and for approach "percentage" the contribution
+        ``perc`` and the cumulative contribution ``cumperc``, see
+        :meth:`_set_priority_load_columns`). These columns are copied onto
+        each priority's matching subcatchment (joined on the shared ``id``
+        column), so both outputs expose the same values. Both are then sorted
+        from highest to lowest ``source_val`` and written to their final,
+        canonical shapefile names, replacing the intermediate working files.
+        """
+        points_obj = self.vct_priority_points
+        subcatchments_obj = points_obj.vct_subcatchments
+
+        gdf_points = points_obj.geodata.sort_values(
+            ["source_val", "id"], ascending=[False, True]
+        ).reset_index(drop=True)
+        old_points_path = Path(points_obj.file_path)
+
+        gdf_sub = subcatchments_obj.geodata.copy()
+        for column in ["source_val", "perc", "cumperc"]:
+            if column in gdf_points.columns:
+                gdf_sub[column] = gdf_sub["id"].map(gdf_points.set_index("id")[column])
+        gdf_sub = gdf_sub.sort_values(
+            ["source_val", "id"], ascending=[False, True]
+        ).reset_index(drop=True)
+        old_subcatchments_path = Path(subcatchments_obj.file_path)
+
         points_path = self.postprocessing_folder / "priority_points.shp"
+        delete_vector(old_points_path)
+        gdf_points.to_file(points_path, spatial_index="YES")
+        self.vct_priority_points = points_path
+
         subcatchments_path = (
             self.postprocessing_folder / "priority_points_subcatchments.shp"
         )
-        for gdf, path in [
-            (gdf_points, points_path),
-            (gdf_subcatchments, subcatchments_path),
-        ]:
-            delete_vector(path)
-            gdf.to_file(path, spatial_index="YES")
-
-        self.vct_priority_points = points_path
+        delete_vector(old_subcatchments_path)
+        gdf_sub.to_file(subcatchments_path, spatial_index="YES")
         self.vct_priority_subcatchments = subcatchments_path
-        self._auto_cleanup_postprocessing_shapefiles()
 
     def convert_output_rsts_to_ton(self):
         """Convert kg-unit modeloutput rasters to ton and expose them on ``self``.
@@ -3011,8 +3237,6 @@ class PostProcess(Factory):
         If a source filename contains ``_kg`` it is replaced with ``_ton``;
         otherwise ``_ton`` is appended to the stem.
         """
-        if self.mask is None:
-            self.mask = self.modelinput.mask.file_path
 
         sources = {
             "sedi_out_ton": self.modeloutput.sedi_out,
@@ -3038,1505 +3262,855 @@ class PostProcess(Factory):
             write_arr_as_rst(arr_ton, rst_out, "float32", self.rp.rasterio_profile)
             setattr(self, attr_name, self.raster_factory(rst_out, flag_mask=False))
 
-    # ========================================================================
-    # TODO: PostProcess CLASS METHODS NOT YET USED BY postprocess.ipynb
-    # ========================================================================
-    # The following PostProcess class methods are implemented but not called
-    # (directly or indirectly) by postprocess.ipynb. These are reserved for
-    # future workflow extensions or advanced use cases.
-    #
-    # - cleanup_postprocessing_shapefiles
-    # - aggregate_subcatchments_for_points
-    # - identify_export_parcel
-    # - aggregate_sedout_parcel
-    # - intersect_sedi_outparcels_with_subcatchments
-    # - select_routing_to_outsidecatchment
-    # - get_total_sediment
-    # - read_total_sediment
-    # - assign_values_df_summary
-    # - process_buffers
-    # - compute_netto_erosion_parcels
-    # - merge_sedi_out_and_cumulative
-    # - add_sediment_to_subcatchments
-    # - add_segment_results_to_vct
-    # - compute_sewer_in_per_catchment
-    # - identify_sinks_in_routing
-    # - set_prckrt_nodata
-    # - calculate_areas_prckrt
-    # - make_facts
-    # - split_sewerin
-    # - write_erosion_deposition_raster
-    # - assign_filenames
-    # - process_and_check_filename
-    # - check_condition_files
-    # - compute_statistics_rasters_per_polygon_vector
+    @property
+    def erosion(self):
+        """Return the erosion raster.
 
-    def cleanup_postprocessing_shapefiles(self, dry_run=False, include_subfolders=True):
-        """Keep only active notebook shapefiles in postprocessing folder.
+        If the raster does not exist yet, it is created via
+        :meth:`split_watereros`.
+        """
+        if self._erosion is None:
+            self.split_watereros()
+        return self._erosion
+
+    @erosion.setter
+    def erosion(self, raster):
+        """Set the erosion raster.
 
         Parameters
         ----------
-        dry_run: bool, default False
-            If True, do not delete files; only report what would be removed.
-        include_subfolders: bool, default True
-            Also scan subfolders (e.g. temporary priority folders).
-
-        Returns
-        -------
-        dict
-            Summary with keys ``kept`` and ``removed``.
+        raster: pathlib.Path or str
+            Path to an existing erosion raster.
         """
-        root = self.postprocessing_folder
-        keep_paths = self._collect_notebook_vector_paths()
+        self._erosion = self.raster_factory(raster, flag_mask=False)
 
-        if include_subfolders:
-            candidates = list(root.rglob("*.shp"))
+    @property
+    def deposition(self):
+        """Return the deposition raster.
+
+        If the raster does not exist yet, it is created via
+        :meth:`split_watereros`.
+        """
+        if self._deposition is None:
+            self.split_watereros()
+        return self._deposition
+
+    @deposition.setter
+    def deposition(self, raster):
+        """Set the deposition raster.
+
+        Parameters
+        ----------
+        raster: pathlib.Path or str
+            Path to an existing deposition raster.
+        """
+        self._deposition = self.raster_factory(raster, flag_mask=False)
+
+    def split_watereros(self):
+        """Split the watereros raster in an erosion and a deposition raster.
+
+        In ``self.modeloutput.watereros_kg``, negative values are erosion and
+        positive values are deposition. Both rasters hold positive values (kg)
+        and zero elsewhere; nodata pixels remain nodata. The rasters are
+        written to ``self.postprocessing_folder`` and set as:
+
+        - :attr:`erosion`: ``Erosion_kg.rst``, ``-watereros`` where
+          ``watereros < 0``
+        - :attr:`deposition`: ``Deposition_kg.rst``, ``watereros`` where
+          ``watereros > 0``
+        """
+        arr_watereros = self.modeloutput.watereros_kg.arr
+        nodata = self.rp.nodata
+        if pd.isna(nodata):
+            valid = ~np.isnan(arr_watereros)
         else:
-            candidates = list(root.glob("*.shp"))
+            valid = arr_watereros != nodata
 
-        removed = []
-        kept = []
-        for shp in candidates:
-            shp_resolved = shp.resolve()
-            if shp_resolved in keep_paths:
-                kept.append(str(shp_resolved))
-                continue
-
-            removed.append(str(shp_resolved))
-            if not dry_run:
-                delete_vector(shp_resolved)
-
-        return {
-            "kept": sorted(kept),
-            "removed": sorted(removed),
+        rasters = {
+            "erosion": ("Erosion_kg.rst", np.clip(-arr_watereros, 0, None)),
+            "deposition": ("Deposition_kg.rst", np.clip(arr_watereros, 0, None)),
         }
+        for attr_name, (filename, arr) in rasters.items():
+            arr = np.where(valid, arr, nodata)
+            rst_out = self.postprocessing_folder / filename
+            write_arr_as_rst(arr, rst_out, "float32", self.rp.rasterio_profile)
+            setattr(self, attr_name, rst_out)
 
-    def aggregate_subcatchments_for_points(
-        self, target_input, tag="subcatchments_to_targets"
+    @property
+    def sedi_out_cumulative(self):
+        """Return the merged sedi_out and cumulative raster.
+
+        If the raster does not exist yet, it is created via
+        :meth:`merge_sedi_out_cumulative`, retaining all river segments.
+        """
+        if self._sedi_out_cumulative is None:
+            self.merge_sedi_out_cumulative()
+        return self._sedi_out_cumulative
+
+    @sedi_out_cumulative.setter
+    def sedi_out_cumulative(self, raster):
+        """Set the merged sedi_out and cumulative raster.
+
+        Parameters
+        ----------
+        raster: pathlib.Path or str
+            Path to an existing merged sedi_out and cumulative raster.
+        """
+        self._sedi_out_cumulative = self.raster_factory(raster, flag_mask=False)
+
+    def merge_sedi_out_cumulative(self, segments_to_retain=None):
+        """Merge the sedi_out and cumulative raster in one sediment flux raster.
+
+        ``self.modeloutput.sedi_out`` holds the outgoing sediment of every land
+        pixel and is zero in river pixels. ``self.modeloutput.cumulative``
+        holds the cumulative sediment load in every river pixel and is zero
+        on land. The sum of both gives one raster (kg) following the sediment
+        from the land pixels through the river network. Nodata pixels of
+        ``sedi_out`` remain nodata. The raster is written to
+        ``SediOut_cumulative_kg.rst`` in ``self.postprocessing_folder`` and
+        set as :attr:`sedi_out_cumulative`.
+
+        Parameters
+        ----------
+        segments_to_retain: list, optional
+            River segment ids (see ``self.modelinput.riversegments``) for which
+            the cumulative sediment load is retained. River pixels of other
+            segments get value zero. Default None, retaining all segments.
+        """
+        arr_sedi_out = self.modeloutput.sedi_out.arr
+        arr_cumulative = self.modeloutput.cumulative.arr
+        nodata = self.rp.nodata
+        if pd.isna(nodata):
+            valid = ~np.isnan(arr_sedi_out)
+            valid_cumulative = ~np.isnan(arr_cumulative)
+        else:
+            valid = arr_sedi_out != nodata
+            valid_cumulative = arr_cumulative != nodata
+
+        if segments_to_retain is not None:
+            arr_segments = self.modelinput.riversegments.arr
+            valid_cumulative &= np.isin(arr_segments, segments_to_retain)
+
+        arr = np.where(valid, arr_sedi_out, 0) + np.where(
+            valid_cumulative, arr_cumulative, 0
+        )
+        arr = np.where(valid, arr, nodata)
+        rst_out = self.postprocessing_folder / "SediOut_cumulative_kg.rst"
+        write_arr_as_rst(arr, rst_out, "float32", self.rp.rasterio_profile)
+
+        self.sedi_out_cumulative = rst_out
+
+    def _element_ids(self, elements):
+        """Return the element id per pixel of the model grid.
+
+        See :meth:`calculate_sediment_balance` for the definition of an element
+        for a raster and vector factory object.
+
+        Parameters
+        ----------
+        elements: AbstractRaster or AbstractVector
+            Raster factory object holding the element id per pixel or polygon
+            vector factory object with an ``id`` column.
+
+        Returns
+        -------
+        arr_ids: numpy.ndarray
+            Element id per pixel (int64), zero for pixels outside an element.
+        valid: numpy.ndarray
+            Boolean array, True for pixels in an element.
+        """
+        nodata = self.rp.nodata
+        if hasattr(elements, "geodata"):
+            gdf = elements.geodata
+            if "id" not in gdf.columns:
+                msg = "Vector must contain an 'id' column."
+                raise ValueError(msg)
+            # only polygons with a positive id are elements
+            gdf = gdf[gdf["id"] > 0]
+            if gdf.empty:
+                msg = "No polygons with a positive id found in the vector."
+                raise ValueError(msg)
+            arr_ids = self.vector_factory(gdf, "Polygon").rasterize(
+                self.modelinput.mask.file_path,
+                self.epsg,
+                col="id",
+                dtype_raster="integer",
+                gdal=False,
+            )
+        elif hasattr(elements, "arr"):
+            arr_ids = np.asarray(elements.arr)
+            if elements is getattr(self.modelinput, "_buffers", None):
+                arr_ids = np.where(arr_ids > 2**14, arr_ids - 2**14, arr_ids)
+            if elements is getattr(self.modelinput, "_compositelanduse", None):
+                max_id = np.iinfo(np.int16).max
+                if np.nanmax(arr_ids) >= max_id:
+                    msg = (
+                        f"The maximum parcel id ({max_id}, int16) is reached in "
+                        "the composite landuse raster: parcel ids are probably "
+                        "recycled, so multiple parcels can have the same id. The "
+                        "sediment balance per parcel is therefore probably not "
+                        "trustworthy. Future development is needed to support "
+                        "catchments with parcel id recycling."
+                    )
+                    warnings.warn(msg)
+        else:
+            msg = (
+                "'elements' must be a raster (AbstractRaster) or vector "
+                "(AbstractVector) factory object."
+            )
+            raise TypeError(msg)
+
+        # only pixels with a positive id belong to an element
+        arr_ids = np.asarray(arr_ids, dtype=np.float64)
+        valid = np.isfinite(arr_ids) & (arr_ids > 0)
+        if not pd.isna(nodata):
+            valid &= arr_ids != nodata
+        if elements is getattr(self, "_vct_grass_strips", None):
+            # only the pixels that are grass strip in the model
+            arr_landuse = np.asarray(self.modelinput.compositelanduse.arr)
+            valid &= arr_landuse == -6
+        if elements is getattr(self, "_vct_parcels", None):
+            # not the pixels where the model gives priority to river (-1),
+            # infrastructure (-2), water (-5) or grass strips (-6)
+            arr_landuse = np.asarray(self.modelinput.compositelanduse.arr)
+            valid &= ~np.isin(arr_landuse, [-1, -2, -5, -6])
+        if not np.any(valid):
+            msg = "No elements (positive ids) found."
+            raise ValueError(msg)
+        arr_ids = np.where(valid, arr_ids, 0).astype(np.int64)
+
+        return arr_ids, valid
+
+    def _store_element_results(
+        self, elements, df, attribute_name, replace_columns=frozenset()
     ):
-        """Aggregate already computed dummy-point subcatchments to parent points.
+        """Store results per element on a raster or vector factory object.
 
-        This supports gradual workflows where points become available over time
-        and their subcatchments are delineated one-by-one.
+        For a vector factory object, the columns of ``df`` are added to
+        ``elements.geodata`` (matched on ``id``), which is written to
+        ``elements.file_path``. Columns of ``df`` and ``replace_columns``
+        already present in the geodata (e.g. from an earlier run) are
+        replaced. For a raster factory object, ``df`` is stored as attribute
+        ``attribute_name`` of ``elements``.
 
         Parameters
         ----------
-        target_input : str, pathlib.Path, or object
-            Target point vector input (``vct_*`` property name, file path,
-            or vector object).
-        tag : str, default "subcatchments_to_targets"
-            Output tag for file naming.
+        elements: AbstractRaster or AbstractVector
+            Raster or vector factory object.
+        df: pandas.DataFrame
+            Results with an ``id`` column.
+        attribute_name: str
+            Attribute name to store ``df`` on a raster factory object.
+        replace_columns: set, optional
+            Additional columns to remove from the geodata.
+        """
+        if hasattr(elements, "geodata"):
+            columns = (set(replace_columns) | set(df.columns)) - {"id"}
+            gdf = elements.geodata.drop(columns=list(columns), errors="ignore")
+            elements.geodata = gdf.merge(
+                df.astype({"id": gdf["id"].dtype}), on="id", how="left"
+            )
+            file_path = getattr(elements, "file_path", None)
+            if file_path is not None:
+                delete_vector(file_path)
+                elements.geodata.to_file(file_path, spatial_index="YES")
+        else:
+            setattr(elements, attribute_name, df)
+
+    def _sediment_balance(self, arr_ids, valid):
+        """Compute the sediment balance per element of an element id raster.
+
+        See :meth:`calculate_sediment_balance` for the definition of the
+        sediment balance and its columns.
+
+        Parameters
+        ----------
+        arr_ids: numpy.ndarray
+            Element id per pixel (int64), zero for pixels outside an element.
+        valid: numpy.ndarray
+            Boolean array, True for pixels in an element.
 
         Returns
         -------
-        pathlib.Path
-            Path to the aggregated subcatchments vector.
+        df_balance: pandas.DataFrame
+            One row per element, sorted on ``id``.
         """
-        points_vector_obj, target_name, _ = self._resolve_point_vector_target(
-            target_input
-        )
-        parent_property_name = (
-            target_input
-            if isinstance(target_input, str) and target_input.startswith("vct_")
-            else None
-        )
-        output_dir = self._point_target_output_dir(parent_property_name)
-        return self._aggregate_dummy_point_subcatchments(
-            points_vector_obj,
-            target_name,
-            tag,
-            output_dir=output_dir,
-        )
+        nodata = self.rp.nodata
+        arr_sedi_out = _raster_values(self.modeloutput.sedi_out.arr, nodata)
+        arr_sewer_in = _raster_values(self.modeloutput.sewer_in.arr, nodata)
+        arr_sedi_export = _raster_values(self.modeloutput.sedi_export.arr, nodata)
 
-    def identify_export_parcel(self):
-        """Identify total sediment leaving a parcel.
-
-        Returns
-        -------
-        df_prckrt: geopandas.GeoDataFrame
-            See
-            :func:`pywatemsedem.postprocess.PostProcess.aggregate_sedout_parcel`
-
-        """
-        # couple sediment out to routing file
-        valid_routing_sedi_out_vector(self)
-        gdf_routing_sedi_out = gpd.read_file(self.vct_routing_sedi_out)
-        gdf_routing_out_of_parcel = select_routing_out_of_parcel(gdf_routing_sedi_out)
-        out_shp = self.postprocessing_folder / "routing_out_of_parcel.shp"
-        gdf_routing_out_of_parcel.to_file(out_shp, spatial_index="YES")
-        df_prckrt = self.aggregate_sedout_parcel(gdf_routing_out_of_parcel)
-
-        return df_prckrt
-
-    def aggregate_sedout_parcel(self, gdf_routing):
-        """Aggregate sediment leaving on the scale of single parcels.
-
-        Parameters
-        ----------
-        gdf_routing: pandas.DataFrame
-            dataframe format of routing file, indicating which target cells
-            flor in which source cells.
-
-        Returns
-        -------
-        df_prckrt: pandas.DataFrame
-            prckrt added with sedi_out for every pixel defined per parcel
-        """
-
-        # load perceelskaart in dataframe format
-        arr_prckrt, profile = load_raster(self.files["rst_prckrt"])
-        df_prckrt = raster_array_to_pandas_dataframe(arr_prckrt, profile)
-
-        for i in ["col", "row"]:
-            df_prckrt[i] = df_prckrt[i].astype(np.float64)
-
-        # aggregate sedi_out of routing to parcel scale
-        gdf_routing = (
-            gdf_routing.groupby(["lnduSource"])
-            .aggregate({"sedi_out": np.sum})
-            .reset_index()
-        )
-        # merge routing to 'perceelskaart'
-        gdf_routing["lnduSource"] = gdf_routing["lnduSource"].astype(np.float64)
-        df_prckrt = df_prckrt.merge(
-            gdf_routing[["sedi_out", "lnduSource"]],
-            left_on="val",
-            right_on="lnduSource",
-            how="left",
-        )
-        df_prckrt.loc[df_prckrt["sedi_out"].isnull(), "sedi_out"] = profile["nodata"]
-        df_prckrt = df_prckrt.drop(["val"], axis=1)
-
-        return df_prckrt
-
-    def intersect_sedi_outparcels_with_subcatchments(
-        self, rst_subcatchment_sinks, df_sedi_out_parcel
-    ):
-        """Find the intersection between the subcatchments of the sinks and the
-        parcels that lie within these subcatchments.
-
-        The sedi_out_parcel map is used to identify the sediment exported out
-        of a parcel.
-
-        Parameters
-        ----------
-        rst_subcatchment_sinks: str or pathlib.Path
-            File path of the subcatcmsinks raster
-        df_sedi_out_parcel: pandas.DataFrame
-            DataFrame of the sedi_out parcel map. This map holds
-            for every pixel the total amount of sediment
-            that is transported outside the parcel in which the parcel lies.
-        """
-        arr_subcatchments, profile = load_raster(rst_subcatchment_sinks)
-        df_subcatchments = raster_array_to_pandas_dataframe(arr_subcatchments, profile)
-
-        # remove pixels with value nodata and zero
-        cond = (df_subcatchments["val"] != profile["nodata"]) & (
-            df_subcatchments["val"] != 0
-        )
-        df_subcatchments = df_subcatchments[cond]
-        # merge with sedi_out defined per parcel
-        df_subcatchments = df_subcatchments.merge(
-            df_sedi_out_parcel[["col", "row", "lnduSource"]],
-            on=["col", "row"],
-            how="left",
-        )
-        # get ids of parcels (lndSource, not equal to none, np.nan)
-        cond = ~df_subcatchments["lnduSource"].isnull()
-        unique_ids = df_subcatchments.loc[cond, "lnduSource"].unique()
-
-        #  set pixels that have no parcel_id (lnduSource) within the
-        #  unique_ids list to nodata
-        cond = df_sedi_out_parcel["lnduSource"].isin(unique_ids)
-        df_sedi_out_parcel.loc[~cond, "SediOut"] = profile["nodata"]
-
-        # write to disk
-        self.postprocessing_folder / "SedoutSinks.tif"
-        profile["driver"] = "GTiff"
-
-        arr_sedi_out = raster_dataframe_to_arr(
-            df_sedi_out_parcel, profile, "SediOut", np.float32
-        )
-
-        write_arr_as_rst(
-            arr_sedi_out,
-            self.rst_sinks,
-            "float32",
-            profile,
-        )
-
-    def select_routing_to_outsidecatchment(self, catchment_name):
-        """Export all routing vectors to the outside of the catchment.
-
-        Parameters
-        ----------
-        catchment_name : str
-            Name of the catchment (used for output file naming).
-        """
-        valid_routing_sedi_out_vector(self)
-
-        logger.info("Determining routing out of the catchment...")
-
-        vct_out = (
-            self.postprocessing_folder / f"routing_to_outside_{catchment_name}.shp"
-        )
-        if not vct_out.exists():
-            gdf_routingsedi_out = gpd.read_file(self.vct_routingsedi_out)
-            gdf_routingsedi_out = gdf_routingsedi_out[
-                gdf_routingsedi_out["lnduTarg"] == 0
+        # sediment carried by every routing vector (routing is 1-based)
+        df_routing = self.modeloutput.routing
+        rows_source = df_routing["row"].to_numpy() - 1
+        cols_source = df_routing["col"].to_numpy() - 1
+        ids_source = arr_ids[rows_source, cols_source]
+        sedi_out_source = arr_sedi_out[rows_source, cols_source]
+        lst_vectors = []
+        for i in (1, 2):
+            cond = (
+                (df_routing[f"target{i}col"] != -99) & (df_routing[f"part{i}"] > 0)
+            ).to_numpy()
+            ids_target = arr_ids[
+                df_routing.loc[cond, f"target{i}row"].to_numpy() - 1,
+                df_routing.loc[cond, f"target{i}col"].to_numpy() - 1,
             ]
-            gdf_routingsedi_out.to_file(vct_out, spatial_index="YES")
+            lst_vectors.append(
+                pd.DataFrame(
+                    {
+                        "id_source": ids_source[cond],
+                        "id_target": ids_target,
+                        "sedi": sedi_out_source[cond]
+                        * df_routing.loc[cond, f"part{i}"].to_numpy(),
+                    }
+                )
+            )
+        df_vectors = pd.concat(lst_vectors, ignore_index=True)
 
-    def get_total_sediment(self):
-        """Make nice output table
+        # select routing vectors crossing an element border
+        df_vectors = df_vectors[df_vectors["id_source"] != df_vectors["id_target"]]
+        sedi_in = df_vectors.groupby("id_target")["sedi"].sum()
+        sedi_out = df_vectors.groupby("id_source")["sedi"].sum()
+
+        df_pixels = pd.DataFrame(
+            {
+                "id": arr_ids[valid],
+                "sewer_in": arr_sewer_in[valid],
+                "sedi_exp": arr_sedi_export[valid],
+                "gross_depo": _raster_values(self.deposition.arr, nodata)[valid],
+                "gross_eros": _raster_values(self.erosion.arr, nodata)[valid],
+            }
+        )
+        df_balance = df_pixels.groupby("id").agg(
+            npixels=("sewer_in", "size"),
+            sewer_in=("sewer_in", "sum"),
+            sedi_exp=("sedi_exp", "sum"),
+            gross_depo=("gross_depo", "sum"),
+            gross_eros=("gross_eros", "sum"),
+        )
+        df_balance["area"] = df_balance["npixels"] * self.rp.resolution**2
+        df_balance["sedi_in"] = sedi_in.reindex(df_balance.index, fill_value=0.0)
+        df_balance["sedi_out"] = sedi_out.reindex(df_balance.index, fill_value=0.0)
+        netto = (
+            df_balance["sedi_in"]
+            - df_balance["sedi_out"]
+            - df_balance["sewer_in"]
+            - df_balance["sedi_exp"]
+        )
+        df_balance["deposition"] = netto.clip(lower=0.0)
+        df_balance["erosion"] = (-netto).clip(lower=0.0)
+        df_balance["eSTE"] = estimate_ste(
+            df_balance["sedi_in"].where(df_balance["sedi_in"] > 0),
+            df_balance["sedi_out"],
+        )
+
+        return df_balance.reset_index()[
+            [
+                "id",
+                "npixels",
+                "area",
+                "sedi_in",
+                "sedi_out",
+                "sewer_in",
+                "sedi_exp",
+                "deposition",
+                "erosion",
+                "gross_depo",
+                "gross_eros",
+                "eSTE",
+            ]
+        ]
+
+    def calculate_sediment_balance(self, elements, compute_priority=None, regions=None):
+        """Compute the sediment balance per element.
+
+        An element is a group of pixels with the same id. Only positive ids
+        are considered: pixels (or polygons) with a zero, negative or nodata id
+        do not belong to an element. The sediment flowing in and out of an
+        element is derived from the routing vectors that cross the element
+        border (source id != target id): every routing vector carries the ``sedi_out``
+        of its source pixel multiplied by its ``part``. Next to this netto
+        erosion and deposition, the gross erosion and deposition are the sums
+        of the erosion and deposition of all pixels in the element
+        (:attr:`erosion` and :attr:`deposition`, created via
+        :meth:`split_watereros` if not yet available).
+
+        Parameters
+        ----------
+        elements: AbstractRaster or AbstractVector
+            Raster factory object holding the element id per pixel (e.g.
+            ``self.modelinput.buffers``) or polygon vector factory object with
+            an ``id`` column (e.g. ``self.vct_grass_strips``). A vector is
+            rasterized on the model grid first, in the same way as grass strips
+            and buffers are rasterized for a scenario (see
+            :meth:`pywatemsedem.geo.vectors.AbstractVector.rasterize`), i.e.
+            every pixel touched by a polygon belongs to the polygon. For
+            ``self.modelinput.buffers``, the buffer body pixels (buffer id +
+            2^14) are part of the buffer. For ``self.vct_grass_strips``, only
+            the pixels that are grass strip in
+            ``self.modelinput.compositelanduse`` (value -6) are part of a grass
+            strip, i.e. not the pixels where the model gives priority to
+            another landuse (e.g. infrastructure or river). Grass strips
+            without such pixels get no sediment balance (nan). For
+            ``self.vct_parcels``, the pixels that are river (-1),
+            infrastructure (-2), water (-5) or grass strip (-6) in
+            ``self.modelinput.compositelanduse`` are not part of a parcel.
+            Parcels without other pixels get no sediment balance (nan).
+        compute_priority: str, optional
+            Sediment balance variable to prioritize the elements on, sorted
+            from highest to lowest (e.g. ``"deposition"`` or ``"eSTE"``), and
+            for which the cumulative sum ``cum_sum`` and cumulative
+            distribution ``cdf`` (%) are added. Only positive values
+            contribute to ``cum_sum`` and ``cdf``, which are nan for the other
+            elements. If not given, the elements are sorted on ``id``.
+        regions: AbstractRaster or AbstractVector, optional
+            Regions of interest to limit the sediment balance to, given as a
+            raster factory object holding the region id per pixel or a polygon
+            vector factory object with an ``id`` column (rasterized in the same
+            way as ``elements``). Only the elements with at least one pixel in
+            a region are kept, ``cum_sum`` and ``cdf`` are computed on these
+            elements only. An element in more than one region is assigned to
+            the region holding most of its pixels (the lowest region id if
+            equal). The sediment balance of an element is computed on all its
+            pixels, also the pixels outside the region.
+
+        Returns
+        -------
+        df_balance: pandas.DataFrame
+            One row per element, with the columns:
+
+            - *id* (int): element id
+            - *region_id* (int): id of the region of the element, only if
+              ``regions`` is given
+            - *npixels* (int): number of pixels of the element
+            - *area* (float): area of the element (m²)
+            - *sedi_in* (float): sediment flowing into the element, i.e.
+              carried by the routing vectors from pixels outside the element to
+              pixels in the element (kg)
+            - *sedi_out* (float): sediment flowing out of the element, i.e.
+              carried by the routing vectors from pixels in the element to
+              pixels outside the element (kg)
+            - *sewer_in* (float): sediment entering the sewer in the element
+              (kg)
+            - *sedi_exp* (float): sediment exported to the river in the
+              element (kg), abbreviated to fit the 10-character limit of
+              shapefile field names
+            - *deposition* (float): ``sedi_in - sedi_out - sewer_in -
+              sedi_exp`` if positive, else zero (kg)
+            - *erosion* (float): ``sedi_out + sewer_in + sedi_exp -
+              sedi_in`` if positive, else zero (kg)
+            - *gross_depo* (float): sum of the deposition of all pixels in the
+              element (kg)
+            - *gross_eros* (float): sum of the erosion of all pixels in the
+              element (kg)
+            - *eSTE* (float): estimated sediment trapping efficiency (%), see
+              :func:`pywatemsedem.grasstrips.estimate_ste`, nan if ``sedi_in``
+              is zero
+            - *cum_sum* (float): cumulative sum of ``compute_priority``, only
+              if ``compute_priority`` is given
+            - *cdf* (float): ``cum_sum`` as percentage of the total of
+              ``compute_priority`` (%), only if ``compute_priority`` is given
+
+        Notes
+        -----
+        For a raster factory object, ``df_balance`` is stored as
+        ``elements.df_sediment_balance``. For a vector factory object, the
+        columns of ``df_balance`` are added to ``elements.geodata``, which is
+        written to ``elements.file_path``. With ``regions``, the elements
+        outside the regions get no sediment balance (nan) in the geodata.
+
+        Parcel ids in ``self.modelinput.compositelanduse`` are limited to the
+        int16 maximum (32767). If this maximum is reached, parcel ids are
+        probably recycled, so multiple parcels can have the same id, and a
+        warning is raised.
+        """
+        arr_ids, valid = self._element_ids(elements)
+        df_balance = self._sediment_balance(arr_ids, valid)
+
+        if regions is not None:
+            df_balance = self._select_elements_in_regions(
+                df_balance, arr_ids, valid, regions
+            )
+
+        if compute_priority is None:
+            df_balance = df_balance.sort_values("id")
+        elif compute_priority in df_balance.columns:
+            df_balance = df_balance.sort_values(compute_priority, ascending=False)
+            # only positive values contribute to the cumulative distribution
+            values = df_balance[compute_priority].where(
+                df_balance[compute_priority] > 0
+            )
+            df_balance["cum_sum"] = values.cumsum()
+            df_balance["cdf"] = 100 * df_balance["cum_sum"] / values.sum()
+        else:
+            msg = (
+                f"'compute_priority' must be one of {df_balance.columns.tolist()}, "
+                f"not '{compute_priority}'."
+            )
+            raise ValueError(msg)
+        df_balance = df_balance.reset_index(drop=True)
+
+        # sediment balance columns from an earlier run are replaced
+        self._store_element_results(
+            elements,
+            df_balance,
+            "df_sediment_balance",
+            replace_columns={"cum_sum", "cdf", "region_id"},
+        )
+
+        return df_balance
+
+    def _select_elements_in_regions(self, df_balance, arr_ids, valid, regions):
+        """Select the elements in the regions and add their region id.
+
+        See :meth:`calculate_sediment_balance` for the definition of the
+        regions.
+
+        Parameters
+        ----------
+        df_balance: pandas.DataFrame
+            Sediment balance per element, with an ``id`` column.
+        arr_ids: numpy.ndarray
+            Element id per pixel (int64), zero for pixels outside an element.
+        valid: numpy.ndarray
+            Boolean array, True for pixels in an element.
+        regions: AbstractRaster or AbstractVector
+            Raster factory object holding the region id per pixel or polygon
+            vector factory object with an ``id`` column.
 
         Returns
         -------
         pandas.DataFrame
-            Sum statistic (columns `value`) for variables (indices).
+            ``df_balance`` limited to the elements in a region, with the
+            column ``region_id`` after ``id``.
         """
-        out = self.read_total_sediment()
-        df = pd.DataFrame.from_dict(out, orient="index", columns=["value (kg)"])
+        try:
+            arr_regions, valid_regions = self._element_ids(regions)
+        except ValueError as e:
+            msg = f"Invalid regions: {e}".replace("elements", "regions")
+            raise ValueError(msg) from e
+        in_region = valid & valid_regions
+        df_pixels = pd.DataFrame(
+            {"id": arr_ids[in_region], "region_id": arr_regions[in_region]}
+        )
+        if df_pixels.empty:
+            msg = "No elements found in the regions."
+            raise ValueError(msg)
+        # the region holding most pixels of the element, the lowest region id
+        # if equal
+        df_region = (
+            df_pixels.groupby(["id", "region_id"])
+            .size()
+            .reset_index(name="npixels")
+            .sort_values(["id", "npixels", "region_id"], ascending=[True, False, True])
+            .drop_duplicates("id")[["id", "region_id"]]
+        )
+        df_balance = df_balance.merge(df_region, on="id", how="inner")
+        columns = df_balance.columns.tolist()
+        columns.remove("region_id")
+        columns.insert(columns.index("id") + 1, "region_id")
+        return df_balance[columns]
+
+    def summarize_model_input(self, vct_parcels=None, vct_grass_strips=None):
+        """Summarize the catchment and its landuse as used by the model.
+
+        By default, the statistics are computed with the model input rasters
+        (``self.modelinput.mask`` and ``self.modelinput.compositelanduse``).
+        If a parcels or grass strips vector is given, the parcel and grass
+        strip statistics are computed with the polygons clipped to the
+        catchment (``self.modelinput.vct_mask``), which is more precise than
+        counting pixels. Statistics that need attribute information are only
+        computed when the corresponding vector is given, otherwise they are NaN
+        and a warning is logged.
+
+        The summary is written to ``model_input_summary.csv`` in
+        ``self.postprocessing_folder``.
+
+        Parameters
+        ----------
+        vct_parcels: str or pathlib.Path, optional
+            Parcels vector file. Only polygons with ``LANDUSE`` -9999
+            (agricultural land) are considered parcels, if the column is
+            present. A ``ntkerend`` column (1 for parcels with non-inversion
+            tillage) is needed to compute *n_parcels_ntkerend*.
+        vct_grass_strips: str or pathlib.Path, optional
+            Grass strips vector file. Defaults to ``self.vct_grass_strips`` if
+            set.
+
+        Returns
+        -------
+        pandas.DataFrame
+            One row per statistic, with the columns *statistic*, *value* and
+            *unit* (``ha``, ``%``, ``m`` or ``-`` for counts and the C-factor).
+            The statistics are:
+
+            - *catchment_area* (float): area of the catchment (ha), from the
+              mask raster.
+            - *n_parcels* (int): number of agricultural parcels, from
+              ``vct_parcels`` if given, otherwise the number of parcel ids in
+              the composite landuse raster.
+            - *parcel_area* (float): area of the agricultural parcels (ha), from
+              ``vct_parcels`` if given, otherwise from the raster.
+            - *rel_parcel_area* (float): share of ``parcel_area`` in the
+              catchment area (%).
+            - *n_parcels_ntkerend* (float): number of parcels with
+              non-inversion tillage, requires ``vct_parcels``.
+            - *n_grass_strips* (float): number of grass strips, requires
+              ``vct_grass_strips``.
+            - *grass_strip_area* (float): area of the grass strips (ha), from
+              ``vct_grass_strips`` if given, otherwise from the raster
+              (landuse -6).
+            - *river_area*, *infrastructure_area*, *forest_area*,
+              *meadow_area*, *open_water_area* (float): area of the landuse
+              classes -1 to -5 in the composite landuse raster (ha).
+            - *rel_<area>* (float): share of every area above (except the
+              catchment area) in the catchment area (%).
+            - *mean_ktc_parcels*, *std_ktc_parcels*, *mean_ktc_grass_strips*,
+              *std_ktc_grass_strips* (float): mean and standard deviation of
+              the ktc of the parcel and grass strip pixels (m), from
+              ``self.modelinput.ktc``.
+            - *mean_cfactor_parcels*, *std_cfactor_parcels*,
+              *mean_cfactor_grass_strips*, *std_cfactor_grass_strips* (float):
+              mean and standard deviation of the C-factor of the parcel and
+              grass strip pixels (-), from ``self.modelinput.cfactor``.
+
+            The parcel and grass strip pixels are taken from the composite
+            landuse raster (landuse > 0 and -6), also when vectors are given.
+            Nodata pixels and the ktc value 9999 are excluded, see
+            :meth:`_landuse_raster_stats`.
+
+            If the parcel or grass strip areas are computed with the vectors,
+            the relative areas do not exactly sum up to 100 %.
+        """
+        pixel_area_ha = self.rp.resolution**2 / 10000.0
+        arr_mask = self.modelinput.mask.arr == 1
+        arr_landuse = self.modelinput.compositelanduse.arr[arr_mask]
+        arr_parcels = arr_landuse[arr_landuse > 0]
+
+        summary = {
+            "catchment_area": np.sum(arr_mask) * pixel_area_ha,
+            "n_parcels": np.unique(arr_parcels).size,
+            "parcel_area": arr_parcels.size * pixel_area_ha,
+            "n_parcels_ntkerend": np.nan,
+            "n_grass_strips": np.nan,
+            "grass_strip_area": np.sum(arr_landuse == -6) * pixel_area_ha,
+        }
+        landuse_classes = {
+            "river": -1,
+            "infrastructure": -2,
+            "forest": -3,
+            "meadow": -4,
+            "open_water": -5,
+        }
+        for name, value in landuse_classes.items():
+            summary[f"{name}_area"] = np.sum(arr_landuse == value) * pixel_area_ha
+
+        missing = []
+        if vct_parcels is not None:
+            gdf_parcels = self._clip_to_catchment(gpd.read_file(vct_parcels))
+            if "LANDUSE" in gdf_parcels.columns:
+                gdf_parcels = gdf_parcels[gdf_parcels["LANDUSE"] == -9999]
+            summary["n_parcels"] = len(gdf_parcels)
+            summary["parcel_area"] = gdf_parcels.area.sum() / 10000.0
+            if "ntkerend" in gdf_parcels.columns:
+                summary["n_parcels_ntkerend"] = np.sum(gdf_parcels["ntkerend"] == 1)
+            else:
+                missing.append("n_parcels_ntkerend ('ntkerend' not in vct_parcels)")
+        else:
+            missing.append("n_parcels_ntkerend (requires vct_parcels)")
+
+        if vct_grass_strips is not None:
+            gdf_grass_strips = gpd.read_file(vct_grass_strips)
+        elif self.vct_grass_strips is not None:
+            gdf_grass_strips = self.vct_grass_strips.geodata
+        else:
+            gdf_grass_strips = None
+            missing.append("n_grass_strips (requires vct_grass_strips)")
+        if gdf_grass_strips is not None:
+            gdf_grass_strips = self._clip_to_catchment(gdf_grass_strips)
+            summary["n_grass_strips"] = len(gdf_grass_strips)
+            summary["grass_strip_area"] = gdf_grass_strips.area.sum() / 10000.0
+
+        if missing:
+            logger.warning(f"Could not compute: {', '.join(missing)}.")
+
+        rows = []
+        for name, value in summary.items():
+            if name.endswith("_area"):
+                rows.append((name, value, "ha"))
+                # relative area next to every area
+                if name != "catchment_area":
+                    relative = value / summary["catchment_area"] * 100
+                    rows.append((f"rel_{name}", relative, "%"))
+            else:
+                rows.append((name, value, "-"))
+        rows.extend(self._landuse_raster_stats(arr_mask))
+        df = pd.DataFrame(rows, columns=["statistic", "value", "unit"])
+        df.to_csv(self.postprocessing_folder / "model_input_summary.csv", index=False)
         return df
 
-    def read_total_sediment(self):
-        """Load the total sediment file
+    def _landuse_raster_stats(self, arr_mask):
+        """Compute the mean and standard deviation of ktc and C-factor per landuse.
 
-        See :func:`pywatemsedem.utils.load_total_sediment_file`
+        The statistics are computed for the parcels (landuse > 0) and the grass
+        strips (landuse -6) of the composite landuse raster, on the pixels in
+        the catchment. Nodata pixels and the ktc value 9999 (no transport
+        capacity limit) are excluded. If no pixel of a landuse is left, the
+        statistics are NaN.
+
+        Parameters
+        ----------
+        arr_mask: numpy.ndarray
+            Boolean array, True for the pixels in the catchment.
 
         Returns
         -------
-        dict_total_sediment: dict
-            See :func:`pywatemsedem.utils.load_total_sediment_file`
+        list of tuple
+            ``(statistic, value, unit)`` per statistic, see
+            :meth:`summarize_model_input`.
         """
-        dict_total_sediment = load_total_sediment_file(self.files["txt_total_sediment"])
-        return dict_total_sediment
+        arr_landuse = self.modelinput.compositelanduse.arr
+        landuses = {
+            "parcels": arr_mask & (arr_landuse > 0),
+            "grass_strips": arr_mask & (arr_landuse == -6),
+        }
+        rasters = {
+            "ktc": (self.modelinput.ktc, "m", [9999]),
+            "cfactor": (self.modelinput.cfactor, "-", []),
+        }
+        rows = []
+        for name, (raster, unit, excluded) in rasters.items():
+            arr = np.asarray(raster.arr, dtype=np.float64)
+            valid = np.isfinite(arr) & ~np.isin(arr, excluded)
+            if not pd.isna(raster.rp.nodata):
+                valid &= arr != raster.rp.nodata
+            for landuse, selection in landuses.items():
+                values = arr[selection & valid]
+                mean = np.mean(values) if values.size else np.nan
+                std = np.std(values) if values.size else np.nan
+                rows.append((f"mean_{name}_{landuse}", mean, unit))
+                rows.append((f"std_{name}_{landuse}", std, unit))
+        return rows
 
-    def assign_values_df_summary(
-        self, df_summary, index, bekken, bekken_id, summary_values, unit="ton"
-    ):
-        """Assign values of summary to the summary dataframe
+    def _clip_to_catchment(self, gdf):
+        """Clip polygons to the catchment polygon (``self.modelinput.vct_mask``).
+
+        Polygons outside the catchment are removed.
 
         Parameters
         ----------
-        df_summary: pandas.DataFrame
-            Dataframe holding all summary values
-        index: int
-            Row index to write summary values to
-        bekken: str
-            Name of the (sub)catchemnt
-        bekken_id: int
-            Id of the bekken
-        summary_values: dict
-
-            - *erosion* (float): amount of netto erosion (watererosion < 0)
-            - *deposition* (float): amount of netto deposition (watererosion >
-              0)
-            - *river* (float): amount of sediment load to river.
-            - *outside_domain* (float): amount of sediment routed out of
-              boundaries catchment
-            - *buffers* (float): amount of sediment trapped in buffers.
-            - *endpoints* (float): amount of sediment load to endpoints.
-
-        unit: str, optional
-            'ton' or 'kg'
-
-        Returns
-        -------
-        df_summary: pandas.DataFrame
-            updated dataframe holding all summary values
-        """
-        if unit == "kg":
-            unit = 1
-        if unit == "ton":
-            unit = 1000
-
-        df_summary.loc[index, "erosie"] = -summary_values["erosion"] / unit
-        df_summary.loc[index, "sedimentatie"] = summary_values["deposition"] / unit
-        df_summary.loc[index, "rivier"] = summary_values["river"] / unit
-        df_summary.loc[index, "waterloop"] = summary_values["river"] / unit
-        df_summary.loc[index, "doorvoerratio"] = (
-            -summary_values["river"] / summary_values["erosion"]
-        )
-        df_summary.loc[index, "buiten_domein"] = summary_values["outside_domain"] / unit
-        df_summary.loc[index, "buffers"] = summary_values["buffers"] / unit
-        df_summary.loc[index, "bekken"] = bekken
-        df_summary.loc[index, "bekken_id"] = bekken_id
-
-        return df_summary
-
-    def process_buffers(self, **kwargs):
-        """Compute the ingoing, outgoing and depositing sediment in buffers.
-
-        Parameters
-        ----------
-        **kwargs : dict
-            Additional keyword arguments passed to ``_process_buffers()``.
-        """
-        self._process_buffers(**kwargs)
-
-    def _process_buffers(self, compute_priority=True, cols=None, vct_out=None):
-        """Compute the ingoing, outgoing and depositing sediment in buffers.
-
-        This function computes the efficiency (deposition = ingoing -
-        outgoing) sediment per buffer. In addition, this result is
-        mapped to a shape file. See
-        :func:`pywatemsedem.postprocess.compute_efficiency_buffers` for an
-        explanation of the algorithm.
-
-        Parameters
-        ----------
-        compute_priority: bool, optional
-            Compute priorities for buffers based on deposition
-        cols: list
-            List of geopandas.GeoDataFrame output columns.
-        vct_out: str or pathlib.Path, default None
-            File path to export. If none, exported to standard name
-        """
-        logger.info("Calculating how much sediment is trapped in each buffer...")
-        if self.dict_ecm_options["Include buffers"] == 1:
-
-            df_out = compute_efficiency_buffers(
-                self.files["rst_buffers"],
-                self.files["rst_sedi_in"],
-                self.files["rst_sedi_out"],
-            )
-
-            gdf_buffer = gpd.read_file(self.files["vct_buffers"])
-            gdf_buffer = gdf_buffer.merge(
-                df_out, left_on="id", right_on="NR", how="left"
-            )
-            gdf_buffer["area"] = gdf_buffer.area
-            if compute_priority:
-                gdf_buffer = _compute_cdf_sediment_load(
-                    gdf_buffer,
-                    "buff_sed",
-                    self.postprocessing_folder,
-                    tag="buffers",
-                    plot=True,
-                )
-            if vct_out is None:
-                vct_out = self.postprocessing_folder / self.files["vct_buffers"].name
-
-            if cols:
-                gdf_buffer = gdf_buffer[cols]
-            gdf_buffer.to_file(vct_out, spatial_index="YES")
-
-            return gdf_buffer
-
-    def compute_netto_erosion_parcels(self, join=True):
-        """Compute the netto erosion per parcel.
-
-        For an explanation of the definition of netto erosion,
-        see :func:`pywatemsedem.postprocess.compute_netto_erosion_parcels`
-
-        Parameters
-        ----------
-        join: bool, optional
-            Join the results of the netto erosion raster calculations to the
-            parcel shape file.
-        """
-        logger.info("Calculating netto erosion for every parcel...")
-        compute_netto_erosion_parcels(
-            self.files["rst_prckrt"],
-            self.files["rst_watereros"],
-            self.files["rst_percelen_prcid"],
-            resolution=self.rp.resolution,
-            fmap=self.postprocessing_folder,
-            flag_write=True,
-            flag_join_vct_parcels=join,
-        )
-
-    def merge_sedi_out_and_cumulative(self, catchment_name, segments_to_retain=None):
-        """Merge SediOut.rst and Cumulative.rst rasters.
-
-        Merge SediOut.rst (sediment output on every land pixel) and
-        Cumulative.rst (sediment output in every river pixel).
-
-        It is possible to retain only certain river segments in the merged
-        raster. Segments not retained get value 0 in the result.
-
-        Parameters
-        ----------
-        catchment_name : str
-            Name of the catchment (used for output file naming).
-        segments_to_retain : list, optional
-            List of segment ids to retain in the analysis.
-        """
-        arr_sedi_out_nonriver, profile = load_raster(self.files["rst_sedi_out"])
-        arr_sedi_out_nonriver = np.where(
-            arr_sedi_out_nonriver != profile["nodata"], arr_sedi_out_nonriver, 0
-        )
-
-        arr_sedi_out_river, profile = load_raster(self.files["rst_cumulative"])
-        if segments_to_retain is None:
-            # take all river segments, i.e. everything not nodata
-            arr_sedi_out_river = np.where(
-                arr_sedi_out_river != profile["nodata"], arr_sedi_out_river, 0
-            )
-        else:
-            # take only river segments in list
-            arr_riversegm, _ = load_raster(self.files["rst_riviersegm"])
-            mask = np.in1d(arr_riversegm, segments_to_retain).reshape(
-                arr_riversegm.shape
-            )
-            arr_sedi_out_river = np.where(mask, arr_sedi_out_river, 0)
-        arr_sedi_out_total = np.where(
-            self.arr_bindomain == 1,
-            arr_sedi_out_river + arr_sedi_out_nonriver,
-            profile["nodata"],
-        )
-        rst_out = self.postprocessing_folder / f"SediOut_merged_{catchment_name}.tif"
-        write_arr_as_rst(
-            arr_sedi_out_total, rst_out, "float32", self.rp.rasterio_profile
-        )
-
-    def add_sediment_to_subcatchments(self, vct_subcatchments):
-        """Adds the sediment input of every river segment to the corresponding
-        subcatchment.
-
-        For every subcatchment the attribute sedar is calculated. Sedar is
-        calculated as sedimentinput/area subcatchment
-
-        Parameters
-        ----------
-        vct_subcatchments: str or pathlib.Path
-            File path of vectorfile which holds the subcatchments subject to
-            inspection.
-
-        """
-        logger.info("Coupling results to subcatchments...")
-        vct_subcatchments = Path(vct_subcatchments)
-
-        df_segments = pd.read_csv(
-            self.files["txt_total_sediment_segments"],
-            sep="\t",
-            skiprows=2,
-            names=["NR", "sediment"],
-        )
-        df_segments["sediment"] = np.round(
-            df_segments["sediment"] / 1000, 3
-        )  # kg to tonnes
-
-        try:
-            gdf_subcatchments = gpd.read_file(vct_subcatchments)
-        except Exception:
-            msg = f"could not open {vct_subcatchments}"
-            logger.error(msg)
-        else:
-            gdf_subcatchments["NR"] = gdf_subcatchments["VALUE"]
-            gdf_subcatchments = gdf_subcatchments.merge(
-                df_segments, on="NR", how="left"
-            )
-            gdf_subcatchments["area"] = gdf_subcatchments.area
-            gdf_subcatchments["sedar"] = (
-                gdf_subcatchments["sediment"] / gdf_subcatchments["area"]
-            )
-            gdf_subcatchments["sedar_ha"] = gdf_subcatchments["sedar"] * 10000.0
-            gdf_subcatchments.drop(columns=["VALUE"], inplace=True)
-            gdf_subcatchments.to_file(vct_subcatchments, spatial_index="YES")
-
-    def add_segment_results_to_vct(self, catchment_name, scenario_label):
-        """Add sediment input to every river segment and calculate sedlen.
-
-        Sedlen is calculated as sediment input divided by river segment length.
-        The resulting shapefile is stored in ``self.vct_riversegment``.
-
-        Parameters
-        ----------
-        catchment_name : str
-            Name of the catchment (used for output file naming).
-        scenario_label : int or str
-            Scenario label (used for output file naming).
-        """
-        logger.info("Coupling results to segments...")
-
-        if (
-            self.files["txt_total_sediment_segments"] is not None
-            and self.files["vct_waterline"] is not None
-        ):
-            df_total_sediment_segments = pd.read_csv(
-                self.files["txt_total_sediment_segments"],
-                sep="\t",
-                skiprows=2,
-                names=["NR", "Sediment"],
-            )
-            df_total_sediment_segments["Sediment"] = np.round(
-                df_total_sediment_segments.Sediment / 1000, 3
-            )  # kg to tonnes
-            df_waterline = gpd.read_file(self.files["vct_waterline"])
-            df_waterline = df_waterline.merge(
-                df_total_sediment_segments, on="NR", how="left"
-            )
-            df_waterline["sedlen"] = df_waterline["Sediment"] / df_waterline.length
-
-            self.vct_riversegment = (
-                self.postprocessing_folder
-                / f"Sedimentexport2Segments_{catchment_name}_"
-                f"s{scenario_label}.shp"
-            )
-
-            df_waterline.to_file(self.vct_riversegment, spatial_index="YES")
-        else:
-            msg = (
-                f"{self.files['txt_total_sediment_segments']} or "
-                f"{self.files['vct_waterline']} does not exist!"
-            )
-            raise IOError(msg)
-
-    def compute_sewer_in_per_catchment(self, vct_subcatchments):
-        """Compute sewer in per subcatchment
-
-        Parameters
-        ----------
-        vct_subcatchments: str or pathlib.Path
-            File path of vectorfile which holds the subcatchments subject to
-            inspection
-
-        """
-        vct_subcatchments = Path(vct_subcatchments)
-        rst_subcatchment = vct_subcatchments.parent / Path(
-            vct_subcatchments.stem + ".sdat"
-        )
-        arr_sewerin, _ = load_raster(self.files["rst_sewerin"])
-        arr_subcatchment, _ = load_raster(rst_subcatchment)
-        sewer_in = []
-        catchids = np.unique(arr_subcatchment)
-        for catchid in catchids:
-            sewerinsum = np.where(arr_subcatchment == catchid, arr_sewerin, 0).sum()
-            sewer_in.append(sewerinsum)
-        data = {"ids": catchids, "sewer_in": sewer_in}
-        df_sewerin = pd.DataFrame.from_dict(data)
-        df_sewerin["sewer_in"] = np.round(
-            df_sewerin["sewer_in"] / 1000, 3
-        )  # kg to tonnes
-        gdf_subcatchments = gpd.read_file(vct_subcatchments)
-        gdf_subcatchments = gdf_subcatchments.merge(
-            df_sewerin, left_on="NR", right_on="ids", how="left"
-        )
-        gdf_subcatchments.drop(columns=["ids"], inplace=True)
-        gdf_subcatchments.to_file(vct_subcatchments, spatial_index="YES")
-
-    def identify_sinks_in_routing(self, catchment_name, scenario_label):
-        """Identify sinks based on whether more than one routing vector goes to a pixel.
-
-        Parameters
-        ----------
-        catchment_name : str
-            Name of the catchment (used for output file naming).
-        scenario_label : int or str
-            Scenario label (used for output file naming).
-        """
-
-        logger.info("Looking for sinks in routing...")
-        txt = self.files["txt_routing"]
-        if txt.exists():
-            # check if file is tab separated
-            with open(txt) as f:
-                first_line = f.readline()
-            if "\t" not in first_line:
-                df_routing = pd.read_csv(
-                    txt, sep=";"
-                )  # old model runs used ; as separator in routing file
-            else:
-                df_routing = pd.read_csv(txt, sep="\t")
-
-            Cnst = self.rp
-            # df_route = df_route.loc[(df_route.target1row != -99) & (
-            # df_route.target2row != -99)].copy()
-            # punten -99 zijn buiten modeldomein
-
-            arr_pfactor, profile = load_raster(self.files["rst_pkaart"])
-            df_pkaart = raster_array_to_pandas_dataframe(arr_pfactor, profile)
-            df_pkaart = df_pkaart[(df_pkaart["val"] == 1)]
-            df_routing = df_routing[["col", "row"]].copy()
-            df_routing.drop_duplicates(inplace=True)
-            df_routing["source"] = 1
-            df_pkaart = df_pkaart.merge(df_routing, on=["col", "row"], how="outer")
-            df_pkaart = df_pkaart.loc[df_pkaart["source"] != 1]
-
-            if not df_pkaart.empty:
-                df_pkaart["sourceX"] = (Cnst["minmax"][0] + (Cnst["res"] / 2)) + Cnst[
-                    "res"
-                ] * (df_pkaart["col"] - 1)
-                df_pkaart["sourceY"] = (Cnst["minmax"][1] + (Cnst["res"] / 2)) + Cnst[
-                    "res"
-                ] * (Cnst["nrows"] - df_pkaart["row"])
-                df_pkaart["geometry"] = df_pkaart.apply(
-                    lambda x: shapely.geometry.Point(
-                        float(x.sourceX), float(x.sourceY)
-                    ),
-                    axis=1,
-                )
-                CRS = {"init": Cnst["epsg"]}
-                gpd_bindomain = gpd.GeoDataFrame(
-                    df_pkaart, geometry="geometry", crs=CRS
-                )
-                vct_out = f"sinks_in_routing_{catchment_name}_s{scenario_label}.shp"
-
-                vct_out = self.postprocessing_folder / vct_out
-                gpd_bindomain.to_file(vct_out, spatial_index="YES")
-                msg = f"{gpd_bindomain.shape[0]} sinks in routing!"
-                logger.info(msg)
-
-                """
-                cmd_args = ['saga_cmd', 'shapes_grid', '0', '-SHAPES',
-                str(outshp)]
-                cmd_args += ['-GRIDS', str(self.perceelRST[
-                self.scenario.years[0]])]
-                cmd_args += ['-RESULT', str(outshp)]
-                cmd_args += ['-RESAMPLING', '0']
-                print(cmd_args)
-                execute_subprocess(cmd_args)
-                """
-
-            else:
-                logger.info("No sinks in routing")
-        else:
-            msg = "routing.txt does not exist!"
-            logger.error(msg)
-
-    def set_prckrt_nodata(self):
-        """Set nodata to 'WaTEM/SEDEM perceelskaart'"""
-        try:
-            rst_prckrt_nodata = self.files["rst_prckrt"].stem + "_nodata.tif"
-            set_no_data_rst(self.files["rst_prckrt"], rst_prckrt_nodata)
-        except KeyError:
-            msg = "'set_no_data_rst' failed for WaTEM/SEDEM perceelskaart."
-            logger.error(msg)
-            raise WSException(msg)
-        except TypeError:
-            msg = "check if scenario is defined correctly"
-            logger.warning(msg)
-            raise WSException(msg)
-
-    def calculate_areas_prckrt(self, year, catchment_name, scenario_label):
-        """Calculate the areas and relative areas of all landuse classes
-        in the parcelmap.
-
-        Parameters
-        ----------
-        year : int
-            Simulation year (used for output file naming).
-        catchment_name : str
-            Name of the catchment (used for output file naming).
-        scenario_label : int or str
-            Scenario label (used for output file naming).
-        """
-
-        if self.files["rst_prckrt"] is None:
-            self.set_prckrt_nodata()
-
-        arr_prckrt, _ = load_raster(self.files["rst_prckrt"])
-
-        res = self.rp.resolution
-        arr_prckrt = np.where(arr_prckrt >= 1, 1, arr_prckrt)
-        vals, counts = np.unique(arr_prckrt, return_counts=True)
-        areas = np.multiply(counts, res**2)
-        mask = np.where(vals == 0, True, False)
-        vals = np.ma.array(vals, mask=mask)
-        areas = np.ma.array(areas, mask=mask)
-        total_area = np.sum(areas)
-        rel_areas = areas / total_area
-
-        df = pd.DataFrame()
-        df["lnduse_class"] = vals
-        df["area"] = areas
-        df["rel_area"] = rel_areas * 100
-        f = self.postprocessing_folder / (
-            f"opp_perceelskaart_{year}_{catchment_name}_" f"s{scenario_label}.csv"
-        )
-        df.to_csv(f, sep=";")
-
-    def make_facts(self, year, catchment_name, scenario_label):
-        """Make a textfile with a number of stats about the simulation.
-
-        Parameters
-        ----------
-        year : int
-            Simulation year (used for output file naming and content).
-        catchment_name : str
-            Name of the catchment (used for output file naming).
-        scenario_label : int or str
-            Scenario label (used for output file naming).
-        """
-        factsfile = self.postprocessing_folder / (
-            f"facts_{catchment_name}_s{scenario_label}.csv"
-        )
-        with open(factsfile, "w") as f:
-            f.write(f";{catchment_name}\n")
-
-            opp_catch = np.sum(
-                self.arr_bindomain[self.arr_bindomain != self.rp.nodata]
-            ) * (self.rp.resolution**2)
-            opp_catch_ha = opp_catch / 10000.0
-
-            f.write(f"Oppervlakte bekken (ha);{opp_catch_ha}\n")
-
-            df_parcel = gpd.read_file(self.files["vct_percelen"])
-            n_parcels = df_parcel.shape[0]
-            f.write(f"Aantal landbouwpercelen {year};{n_parcels}\n")
-            df_parcel["opp"] = df_parcel.area
-            opp_parcels = df_parcel.opp.sum()
-            opp_parcels_ha = opp_parcels / 10000.0
-            f.write(f"Oppervlakte landbouwpercelen (ha) {year};{opp_parcels_ha}\n")
-            # (SG/DR) share of agricultural parcels
-            aandeel_landbouw = (opp_parcels_ha / opp_catch_ha) * 100
-            f.write(f"relatieve opp landbouwpercelen (%) {year};{aandeel_landbouw}\n")
-
-            if "Lndgbrk" in df_parcel.columns:
-                n_nt_kerend = df_parcel[df_parcel.ntkerend == 1].shape[0]
-                f.write(f"Aantal nt-kerend bewerkte percelen {year};{n_nt_kerend}\n")
-            df_grass = gpd.read_file(self.files["vct_grass_strips"])
-            n_grass = df_grass.shape[0]
-            f.write(f"Aantal grasstroken {year};{n_grass}\n")
-
-    def split_sewerin(self, scenario_label):
-        """Split the sewerin raster with the sewer_id raster.
-
-        See :func:`pywatemsedem.postprocess.split_endpoints_in_raster`
-
-        Parameters
-        ----------
-        scenario_label : int or str
-            Scenario label (used for output file naming).
-
-        Returns
-        -------
-        tuple
-            ``(rst_sewers, rst_ditches)`` file paths.
-        """
-
-        rst_sewers = (
-            Path(self.postprocessing_folder)
-            / f"endpoints_in_sewers_s{scenario_label}.rst"
-        )
-        rst_ditches = (
-            Path(self.postprocessing_folder)
-            / f"endpoints_in_ditches_s{scenario_label}.rst"
-        )
-
-        split_endpoints_in_raster(
-            self.files["rst_endpoints_id"],
-            self.files["rst_endpoints"],
-            rst_sewers,
-            rst_ditches,
-        )
-        return rst_sewers, rst_ditches
-
-    def write_erosion_deposition_raster(self):
-        """Write erosion and deposition ratser based on watereros"""
-        self.files["rst_erosion"] = create_erosion_raster(self.files["rst_watereros"])
-        self.files["rst_deposition"] = create_deposition_raster(
-            self.files["rst_watereros"]
-        )
-
-    @property
-    def sinks(self):
-        """Getter Sinks attribute."""
-        return self._sinks
-
-    @sinks.setter
-    def sinks(self, raster):
-        """Setter
-
-        Parameters
-        ----------
-        raster: pathlib.Path | str
-        """
-        self._sinks = self.raster_factory(raster, flag_mask=True)
-
-    def assign_filenames(self, fmap_results, year, catchment_name, scenario_label):
-        """Use filestructure defined in the package to appoint names of files.
-
-        Parameters
-        ----------
-        fmap_results : str or pathlib.Path
-            Folder path (scenario_XX).
-        year : int
-            Simulation year (used for filename formatting).
-        catchment_name : str
-            Name of the catchment (used for filename formatting).
-        scenario_label : int or str
-            Scenario label (used for filename formatting).
-        """
-        files = {}
-
-        df_datastructure_files = read_filestructure()
-
-        for index in df_datastructure_files.index:
-            f = get_tuple_datastructure(df_datastructure_files, index)
-            argument_inputs = {
-                "year": year,
-                "catchment_name": catchment_name,
-                "scenario": scenario_label,
-            }
-            filename = self.process_and_check_filename(
-                fmap_results, *f, argument_inputs
-            )
-            tag_variable = df_datastructure_files.loc[index, "tag_variable"]
-            prefix_variable = df_datastructure_files.loc[index, "prefix_variable"]
-            files[prefix_variable + "_" + tag_variable] = filename
-
-        self.files = files
-
-    def process_and_check_filename(
-        self,
-        fmap_results,
-        subfolder,
-        filename,
-        extension,
-        arguments,
-        mandatory,
-        condition,
-        arguments_input,
-    ):
-        """
-        Build full filename and set conditions coupled to the presence of a
-        file
-
-        Parameters
-        ----------
-        fmap_results: str or pathlib.Path
-            Folder path (scenario_XX)
-        subfolder: str or pathlib.Path
-            Folder path in which a specific file 'filename' resides
-        filename: str
-            File path (without full path, without extension, with string
-            formatting %)
-        extension: str
-            Extension of the file (e.g. .tif, .shp, ..)
-        arguments:
-            Argument for the string formatting
-        mandatory: int
-            Indicate whether file is a mandatory file (0/1)
-        condition
-            Condition coupled when file is present (e.g. `Include buffers`,
-            `Include sewers`, ..)
-        arguments_input: dict
-            Dictionary with input arguments for filename string formatting
-            (e.g. year, catchment_name, scenario).
-
-        Returns
-        -------
-        full_filename: pathlib.Path
-            File path
-        """
-        full_filename = process_filename(
-            fmap_results, subfolder, filename, extension, arguments, arguments_input
-        )
-        exists = check_if_file_exists(full_filename, mandatory)
-        self.check_condition_files(condition, exists)
-
-        if int(mandatory) == 1:
-            try:
-                open(full_filename)
-            except IOError:
-                msg = f"Mandatory file '{filename}' not found"
-                logging.error(msg)
-        else:
-            try:
-                open(full_filename)
-            except IOError:
-                msg = f"Optional file '{filename}' not found, ignoring"
-                logging.warning(msg)
-
-        return full_filename
-
-    def check_condition_files(self, condition, exists):
-        """Set conditions coupled to the presence of a file
-
-        Parameters
-        ----------
-        condition: str
-            Specific condition coupled to the presence of a file
-        exists: bool
-            File exist (True/False)
-
-        Notes
-        -----
-        The condition defines which pywatemsedem option
-        (see :func:pywatemsedem.CNWS.UserChoices) should be considered as
-        True/False given that a file (exists) is present in the pywatemsedem
-        filesystem. For example: the presence of the buffers.rst raster in the
-        modeloutput indicates that the Include buffers option was set to True in
-        the pywatemsedem data processing.
-
-        """
-        lst_output_options = [
-            "Write aspect",
-            "Write LS factor",
-            "Write slope",
-            "Write upstream area",
-            "Write routing table",
-            "Write RUSLE",
-            "Write sediment export",
-            "Write water erosion",
-            "Output per river segment",
-        ]
-
-        lst_ecm_options = ["Include buffers", "UseGras"]
-
-        if condition != "":
-            if condition == "Include sewers":
-                if exists:
-                    self.dict_model_options["Include sewers"] = True
-                else:
-                    self.dict_model_options["Include sewers"] = False
-
-            elif condition in lst_ecm_options:
-                if exists:
-                    self.dict_ecm_options[condition] = True
-                else:
-                    self.dict_ecm_options[condition] = False
-
-            elif condition in lst_output_options:
-                if exists:
-                    self.dict_output_options[condition] = True
-                else:
-                    self.dict_output_options[condition] = False
-
-            else:
-                msg = (
-                    f"Condition '{condition}' not know, check implementation in "
-                    f"datamodel'"
-                )
-                logger.info(msg)
-                raise IOError(msg)
-
-    def compute_statistics_rasters_per_polygon_vector(self, vct):
-        """Compute statistics for raster for an input polygon vector
-
-        Parameters
-        ----------
-        vct: pathlib.Path
-            Polygon vector file
+        gdf: geopandas.GeoDataFrame
+            Polygon vector data.
 
         Returns
         -------
         geopandas.GeoDataFrame
-            Geopandas dataframe of vct with statistics per polygon.
+            Polygons clipped to the catchment.
         """
-        dict_operators = {"SUM": True}
-        vct_out = self.postprocessing_folder / Path(f"{vct.stem}_statistics.shp")
-        rst_erosion = create_erosion_raster(self.modeloutput.watereros_kg.file_path)
-        rst_deposition = create_deposition_raster(
-            self.modeloutput.watereros_kg.file_path
-        )
-        lst_rasters = [
-            rst_erosion.absolute(),
-            rst_deposition.absolute(),
-            self.modeloutput.sedi_export.file_path.absolute(),
-            # self.modeloutput.sewers_in.file_path.absolute(),
-            # self.modeloutput.ditches_in.file_path.absolute(),
-        ]
-        lst_names = [
-            "Erosion (kg)",
-            "Deposition (kg)",
-            "River (kg)",
-            # "Sewers (kg)",
-            # "Ditches (kg)",
-        ]
-
-        compute_statistics_rasters_per_polygon_vector(
-            lst_rasters,
-            Path(vct).absolute(),
-            vct_out.absolute(),
-            lst_names,
-            dict_operators,
-            normalize=True,
-            ton=False,
-        )
+        if gdf.crs is not None and gdf.crs.to_epsg() != int(self.epsg):
+            gdf = gdf.to_crs(epsg=int(self.epsg))
+        gdf = gpd.clip(gdf, self.modelinput.vct_mask.geodata)
+        return gdf[~gdf.is_empty & (gdf.area > 0)]
 
 
-def _search_priority_subcatchments(
-    arr_source,
-    rp,
-    txt_routing,
-    resmap,
-    nmax=None,
-    threshold_percentage=None,
-):
-    """Greedily select priority subcatchments on a source raster.
-
-    See :meth:`PostProcess.identify_priority_areas` for the algorithm,
-    including how nested subcatchments are handled.
+def _raster_values(arr, nodata):
+    """Return ``arr`` as float64 with nodata and non-finite values set to zero.
 
     Parameters
     ----------
-    arr_source: numpy.ndarray
-        Source raster array, with nodata as defined by ``rp``. Not modified.
-    rp: pywatemsedem.geo.rasterproperties.RasterProperties
-        Raster properties of ``arr_source``.
-    txt_routing: str or pathlib.Path
-        Routing table to delineate subcatchments with.
-    resmap: pathlib.Path
-        Folder to write intermediate delineation files to.
-    nmax: int, optional
-        Stop once this many priorities are found.
-    threshold_percentage: float, optional
-        Stop once ``cumperc`` reaches this percentage. Only then are
-        ``perc`` and ``cumperc`` computed.
+    arr: numpy.ndarray
+        Raster values.
+    nodata: float
+        Nodata value of the raster.
 
     Returns
     -------
-    list of dict
-        One record per priority, from highest to lowest ``source_val``,
-        with keys ``row`` and ``col`` (0-based indices of the priority
-        pixel), ``source_val`` (source value of that pixel), ``load``,
-        ``geometry`` (subcatchment polygon) and, if ``threshold_percentage``
-        is given, ``perc`` and ``cumperc``.
+    numpy.ndarray
+        Raster values, zero for nodata and non-finite values.
     """
-    valid = _priority_valid_mask(arr_source, rp.nodata)
-    if threshold_percentage is not None:
-        total_load = arr_source[valid].sum(dtype=np.float64)
-    priorities = []
-
-    round_id = 0
-    while np.any(valid):
-        round_id += 1
-        cells = np.flatnonzero(valid)
-        row, col = np.unravel_index(
-            cells[np.argmax(arr_source.flat[cells])], arr_source.shape
-        )
-        value = float(arr_source[row, col])
-        catch, geometry = _delineate_cell_subcatchment(
-            row, col, arr_source.shape, rp, txt_routing, resmap, tag=round_id
-        )
-        valid &= ~catch
-
-        # Earlier priorities lying upstream of this one are nested inside its
-        # subcatchment: absorb them, attributing the parent subcatchment to the
-        # highest-value point (ties: the most downstream, i.e. largest one).
-        nested = [p for p in priorities if catch[p["row"], p["col"]]]
-        record = {
-            "row": row,
-            "col": col,
-            "source_val": value,
-            "load": value + sum(p["load"] for p in nested),
-            "n_cells": int(catch.sum()),
-            "geometry": geometry,
-        }
-        if nested:
-            priorities = [p for p in priorities if not catch[p["row"], p["col"]]]
-            best = max([record] + nested, key=lambda p: (p["source_val"], p["n_cells"]))
-            record.update({k: best[k] for k in ["row", "col", "source_val"]})
-        priorities.append(record)
-        priorities.sort(key=lambda p: p["source_val"], reverse=True)
-
-        # Don't stop while pixels tied with this one remain: one of them may
-        # lie downstream and absorb earlier priorities.
-        tie_pending = np.any(valid & (arr_source == value))
-        if nmax is not None and len(priorities) >= nmax and not tie_pending:
-            break
-        if threshold_percentage is not None:
-            _update_priority_cumperc(priorities, total_load)
-            if priorities[-1]["cumperc"] >= threshold_percentage:
-                break
-
-    # Several non-nested tied pixels can overshoot `nmax`.
-    return priorities if nmax is None else priorities[:nmax]
+    arr = np.asarray(arr, dtype=np.float64)
+    invalid = ~np.isfinite(arr)
+    if not pd.isna(nodata):
+        invalid |= arr == nodata
+    return np.where(invalid, 0.0, arr)
 
 
-def _update_priority_cumperc(priorities, total_load):
-    """(Re)compute ``perc`` and ``cumperc`` of ranked priorities in place.
+def _replace_infinite_values(gdf, column):
+    """Return a copy of ``gdf`` with infinite values in ``column`` set to NaN.
 
-    ``perc`` is a priority's ``load`` as percentage of ``total_load``,
-    ``cumperc`` the running sum of ``perc`` in the order of ``priorities``.
+    Infinite values (e.g. an efficiency of a grass strip without incoming
+    sediment) cannot be mapped on a colormap. As NaN, they are not drawn.
 
     Parameters
     ----------
-    priorities: list of dict
-        Priority records holding a ``load``, ranked from highest to lowest
-        ``source_val``.
-    total_load: float
-        Load to express percentages against.
-    """
-    cumulative_load = 0.0
-    for p in priorities:
-        cumulative_load += p["load"]
-        if total_load != 0:
-            p["perc"] = 100 * p["load"] / total_load
-            p["cumperc"] = 100 * cumulative_load / total_load
-        else:
-            p["perc"] = p["cumperc"] = np.nan
-
-
-def _delineate_cell_subcatchment(row, col, shape, rp, txt_routing, resmap, tag):
-    """Delineate the subcatchment draining to a single raster cell.
-
-    Parameters
-    ----------
-    row, col: int
-        0-based raster indices of the cell.
-    shape: tuple
-        Raster shape ``(nrows, ncols)``.
-    rp: pywatemsedem.geo.rasterproperties.RasterProperties
-        Raster properties.
-    txt_routing: str or pathlib.Path
-        Routing table to delineate with.
-    resmap: pathlib.Path
-        Folder to write intermediate delineation files to.
-    tag: int or str
-        Tag used for intermediate file naming.
+    gdf: geopandas.GeoDataFrame
+        Vector data to plot.
+    column: str
+        Column used for value-based coloring.
 
     Returns
     -------
-    catch: numpy.ndarray
-        Boolean mask of the subcatchment cells (including the cell itself).
-    geometry: shapely.geometry.base.BaseGeometry
-        Subcatchment polygon.
+    geopandas.GeoDataFrame
+        ``gdf`` itself if ``column`` is not a float column or holds no infinite
+        values, otherwise a copy with infinite values replaced by NaN.
     """
-    arr_seed = np.full(shape, rp.nodata, dtype=np.float64)
-    arr_seed[row, col] = 1
-    rst_seed = resmap / f"id_{tag}.rst"
-    write_arr_as_rst(arr_seed, rst_seed, np.int32, rp.rasterio_profile)
-
-    rst_catch, vct_catch = define_subcatchments_saga(
-        rst_seed, txt_routing, resmap, rp.gdal_profile, tag=tag
-    )
-    catch = load_raster(rst_catch)[0] > 0
-    catch[row, col] = True
-    geometry = gpd.read_file(vct_catch).geometry.union_all()
-    return catch, geometry
+    if not pd.api.types.is_float_dtype(gdf[column]):
+        return gdf
+    cond_infinite = np.isinf(gdf[column])
+    if not cond_infinite.any():
+        return gdf
+    gdf = gdf.copy()
+    gdf.loc[cond_infinite, column] = np.nan
+    return gdf
 
 
-def _priority_records_to_gdfs(priorities, rp, epsg):
-    """Build priority points and subcatchments from search records.
+def _convert_rst_sinks_to_vct(raster, vct_out, kind, epsg="EPSG:31370", type_ids=None):
+    """Convert a sinks raster to a point vector file.
+
+    A sinks raster is defined as a raster holding captured sediment loads in kg
+    (i.e. ``sewer_in``, ``sedi_export``). Every pixel with a load of at least
+    0.001 ton becomes a point (see
+    :func:`pywatemsedem.geo.rasters.AbstractRaster.to_points`), holding the
+    load in ton (``sediment``), the kind of sink (``type``), the type id of the
+    pixel (``type_id``, only if ``type_ids`` is given) and the cumulative load
+    (``cumsum``, ton) and percentage (``cumperc``) from the highest to the
+    lowest load.
 
     Parameters
     ----------
-    priorities: list of dict
-        Ranked records as returned by :func:`_search_priority_subcatchments`.
-    rp: pywatemsedem.geo.rasterproperties.RasterProperties
-        Raster properties of the source raster.
-    epsg: int or str
-        EPSG code or ``"EPSG:XXXXX"`` format.
-
-    Returns
-    -------
-    tuple
-        ``(gdf_points, gdf_subcatchments)``, both in ranking order and
-        sharing an ``id`` column numbered 1..N in that order.
-    """
-    df = pd.DataFrame(priorities)
-    df["id"] = np.arange(1, len(df) + 1, dtype=int)
-    # `perc`/`cumperc` are only computed for approach "percentage".
-    value_columns = [c for c in ["source_val", "perc", "cumperc"] if c in df]
-
-    profile = rp.gdal_profile
-    minx, miny, _, _ = profile["minmax"]
-    res = profile["res"]
-    x = minx + (df["col"] + 0.5) * res
-    y = miny + (profile["nrows"] - df["row"] - 0.5) * res
-
-    gdf_points = gpd.GeoDataFrame(
-        df[["id"] + value_columns].assign(row=df["row"] + 1, col=df["col"] + 1),
-        geometry=gpd.points_from_xy(x, y),
-        crs=epsg,
-    )
-    gdf_subcatchments = gpd.GeoDataFrame(
-        df[["id"] + value_columns],
-        geometry=gpd.GeoSeries(list(df["geometry"])).values,
-        crs=epsg,
-    )
-    gdf_subcatchments.insert(1, "AREA_HA", gdf_subcatchments.area / 10000.0)
-    return gdf_points, gdf_subcatchments
-
-
-def _compute_efficiency_grass_strips(
-    txt_routing, rst_grass_strips, rst_prckrt, rst_sedi_out
-):
-    """Compute statistics for grass strips:
-
-    1. Compute the individual sediment input and output per routing element
-    2. Compute the incoming and outgoing sediment per gras_id
-    3. Compute the total incoming and outgoing sediment aggregated over all
-       grass strips
-
-    Parameters
-    ----------
-    txt_routing: str or pathlib.Path
-        File path of the WaTEM/SEDEM routing table
-    rst_grass_strips: str or ppathlib.Path
-        raster grass strips with id's filename
-    rst_prckrt: str or pathlib.Path
-        raster WaTEM/SEDEM perceelskaart
-    rst_sedi_out: str or pathlib.Path
-        File path WaTEM/SEDEM output raster 'SediOut_kg.rst'
-
-    Returns
-    -------
-    sediment_load_grass_strips_in: float
-        Total sediment load streaming into all gras strips (kg)
-    sediment_load_grass_strips_out: float
-        Total sediment load streaming out of all gras strips (kg)
-    df_efficiency: pandas.DataFrame
-
-        Sediment load flowing in and flowing out grass strip with the columns:
-
-                - *id* (float): grass_id
-        - *npixels_t* (float: number of pixels of target grass strip
-        - *sedi_in* (float): total incoming sediment in grass strip (kg)
-        - *sedi_out* (float): total outgoing sediment out of grass strip (kg)
-        - *eSTE* (float): estimated sediment trapping efficiency, see
-          :func:`pywatemsedem.grasstrips.estimate_ste` (%)
-        - sed (float): amount of sedimentation (kg)
-
-    Note
-    ----
-    The output uses a single grass strip identifier in column ``id``.
-    """
-    # load files
-    arr_prckrt, _ = load_raster(rst_prckrt)
-    arr_grass_strips_id, profile = load_raster(rst_grass_strips)
-
-    # Filter grass-strip ids directly on array level: only pixels that are
-    # grass strip land-use (-6) in the perceelskaart are retained.
-    arr_grass_strips_id = np.where(
-        arr_prckrt == -6,
-        arr_grass_strips_id,
-        profile["nodata"],
-    )
-    df_grass_strips = raster_array_to_pandas_dataframe(arr_grass_strips_id, profile)
-
-    arr_sedi_out, profile_sedi_out = load_raster(rst_sedi_out)
-    df_sedi_out = raster_array_to_pandas_dataframe(arr_sedi_out, profile_sedi_out)
-    df_routing = open_txt_routing_file(txt_routing)
-
-    df_grass_strips["val"] = df_grass_strips["val"].astype(np.float64)
-
-    # merge grass strips with sedi_out raster
-    df_routing_grasid = merge_grass_strip_id_and_sedi_out_to_routing(
-        df_grass_strips, df_sedi_out, df_routing
-    )
-
-    # format df_routing_grass to a list format
-    df_routing_grass_T = reformat_routing_grass(df_routing_grasid)
-
-    # aggregate per grass strip
-    df_efficiency = aggregate_sedi_in_and_sedi_out_grass_strips(df_routing_grass_T)
-
-    # compute counts
-    arr_id, arr_npixels_t = np.unique(arr_grass_strips_id, return_counts=True)
-    df_counts = pd.DataFrame()
-    df_counts["id"] = arr_id
-    df_counts["npixels_t"] = arr_npixels_t
-    df_efficiency = df_efficiency.merge(df_counts, on="id")
-    sediment_load_grass_strips_in = np.sum(df_efficiency["sedi_in"])
-    sediment_load_grass_strips_out = np.sum(df_efficiency["sedi_out"])
-
-    return sediment_load_grass_strips_in, sediment_load_grass_strips_out, df_efficiency
-
-
-def _identify_subcatchments_to_target_ids(
-    rst_target_ids,
-    txt_routing_nonriver,
-    resmap,
-    profile,
-    tag="subcatchments_to_targets",
-):
-    """Identify subcatchments draining to positive target ids.
-
-    Parameters
-    ----------
-    rst_target_ids: str or pathlib.Path
-        File path of a raster holding positive target id values
-        (e.g. buffers, sinks). Non-target cells must be nodata or <= 0.
-    txt_routing_nonriver: str or pathlib.Path
-        File path of the WaTEM/SEDEM routing table without river routing included
-    resmap: str or pathlib.Path
-        Folder path of results folder
-    profile: rasterio.profiles
-        See :func:`rasterio.open`.
-    tag: str, default "subcatchments_to_targets"
-        Tag used by :func:`define_subcatchments_saga` for output naming.
-
-    Returns
-    -------
-    tuple
-        ``(rst_subcatchments, vct_subcatchments)`` as returned by
-        :func:`define_subcatchments_saga`.
-    """
-    rst_target_ids = Path(rst_target_ids)
-    arr_target_ids, _ = load_raster(rst_target_ids)
-
-    # Accept both legacy dict-like profiles and RasterProperties instances.
-    if isinstance(profile, dict):
-        gdal_profile = profile
-    elif hasattr(profile, "gdal_profile"):
-        gdal_profile = profile.gdal_profile
-    else:
-        msg = "'profile' must be a dict or provide a 'gdal_profile' attribute."
-        raise TypeError(msg)
-
-    nodata = gdal_profile["nodata"]
-
-    cond_valid = arr_target_ids > 0
-    if pd.isna(nodata):
-        cond_valid = cond_valid & (~np.isnan(arr_target_ids))
-    else:
-        cond_valid = cond_valid & (arr_target_ids != nodata)
-
-    target_ids = np.unique(arr_target_ids[cond_valid])
-    if target_ids.size == 0:
-        msg = f"No positive target ids found in raster '{rst_target_ids}'."
-        raise ValueError(msg)
-
-    mask = np.isin(arr_target_ids, target_ids)
-    arr_targets = np.where(mask, arr_target_ids, nodata).astype(np.float32)
-
-    rst_targets = resmap / (str(rst_target_ids.stem) + "_targets.rst")
-    rp_temp = RasterProperties.from_gdal(gdal_profile)
-
-    write_arr_as_rst(
-        arr_targets, rst_targets, arr_targets.dtype, rp_temp.rasterio_profile
-    )
-
-    return define_subcatchments_saga(
-        rst_targets,
-        txt_routing_nonriver,
-        resmap,
-        gdal_profile,
-        tag=tag,
-    )
-
-
-def _compute_cdf_sediment_load(
-    df,
-    column_value,
-    resmap,
-    tag=None,
-    no_data=None,
-    ignore_negative_values=False,
-    sort_ascending=True,
-    plot=False,
-):
-    """Compute the cdf of sediment load in 'column_value' in the dataframe df
-
-    Parameters
-    ----------
-    df: pandas.DataFrame
-        Dataframe to compute cdf for
-        - *column_value* (float): sediment load values
-    column_value: str
-        Column in 'df' to compute cdf for
-    resmap: str or pathlib.Path
-        Folder path to which write figure to
-    tag: str, optional
-        Tag appended to the output filename (e.g. ``"buffers"``,
-        ``"grass_strips"``).
-    no_data: float, optional
-        No_data value in 'column_value'
-    ignore_negative_values: float, optional
-        Ignore negative values in column_value
-    sort_ascending: bool, optional
-        Sort values in ascending order before cumulative aggregation.
-        If ``False``, the cumulative statistics are computed from highest
-        values to lowest values.
-    plot: str, optional
-        Write plot to disk (True/False)
-
-    Returns
-    -------
-    df: pandas.DataFrame
-        Updated dataframe with cdf
-
-        - *column_value* (float): sediment load values
-        - *cum_sum* (float): cumulative sum of sediment load
-        - *cdf* (float): cumulative distribution estimate
-
-    """
-    # calculate cumulative sum and cdf, normalized to total deposition across
-    # all valid rows (optionally only positive values).
-    df["value"] = df[column_value]
-    df = df.sort_values("value", ascending=sort_ascending)
-    df[["rank", "cum_sum", "cdf"]] = np.nan
-
-    cond_valid = df["value"] != no_data
-    if ignore_negative_values:
-        cond_contrib = cond_valid & (df["value"] > 0.0)
-    else:
-        cond_contrib = cond_valid
-
-    total_contrib = df.loc[cond_contrib, "value"].sum()
-
-    if np.any(cond_contrib):
-        df.loc[cond_contrib, "rank"] = np.arange(len(df.loc[cond_contrib]))
-        df.loc[cond_contrib, "cum_sum"] = df.loc[cond_contrib, "value"].cumsum()
-        if total_contrib > 0:
-            df.loc[cond_contrib, "cdf"] = (
-                100 * df.loc[cond_contrib, "cum_sum"] / total_contrib
-            )
-
-    if plot:
-        if tag is not None:
-            fname = resmap / f"cumulative_sedimentload_{tag}.png"
-        else:
-            fname = resmap / "cumulative_sedimentload.png"
-        plot_cumulative_sedimentload(df.loc[cond_contrib], fname)
-
-    return df
-
-
-def _convert_rst_sinks_to_vct(rst_in, vct_out, kind, epsg="EPSG:31370"):
-    """Convert a sinks raster to a vector file.
-
-    A sinks raster is defined as a raster holding captured sediment loads
-    (i.e. rst_sewer_in, rst_sedi_export).
-
-    Parameters
-    ----------
-    rst_in: str or pathlib.Path
-        Input raster subject to convert to shape
+    raster: pywatemsedem.geo.rasters.AbstractRaster
+        Raster factory object of the sinks raster (kg).
     vct_out: str or pathlib.Path
         File path of the output point vector shapefile.
     kind: str
         'sewer' or 'river'
-    epsg: str, default "EPSG:31370"
+    epsg: str or int, default "EPSG:31370"
         EPSG code for the output vector CRS.
+    type_ids: pywatemsedem.geo.rasters.AbstractRaster, optional
+        Raster factory object holding a type id per pixel (e.g.
+        ``Modelinput.sewers_id``), added as ``type_id`` column.
     """
     if kind not in ["river", "sewer"]:
         raise KeyError(f"{kind} of sink not in known.")
 
-    rst_in = Path(rst_in)
-    basename = rst_in.stem
-    _, profile = load_raster(rst_in)
-    nodata = profile["nodata"]
-
-    cmd_args = ["saga_cmd", SAGA_FLAGS, "shapes_grid", "3"]
-    cmd_args += ["-GRIDS", str(rst_in)]
-    cmd_args += ["-POINTS", str(vct_out)]
-    execute_saga(cmd_args)
-
-    gdf_out = gpd.read_file(vct_out)
-    value_col = basename[:11]
-    if pd.isna(nodata):
-        cond_valid = (~gdf_out[value_col].isna()) & (gdf_out[value_col] != 0)
-    else:
-        cond_valid = (
-            (gdf_out[value_col] != nodata)
-            & (~gdf_out[value_col].isna())
-            & (gdf_out[value_col] != 0)
-        )
-    gdf_out = gdf_out.loc[cond_valid].copy()
-
+    gdf_out = raster.to_points(column="sediment")
     gdf_out = gdf_out.set_crs(epsg, allow_override=True)
     gdf_out["type"] = kind
-    gdf_out.rename(columns={basename[:11]: "sediment"}, inplace=True)
-    gdf_out["sediment"] = np.round(
-        gdf_out.sediment / 1000, 3
-    )  # convert from kg to tonnes
+    if type_ids is not None:
+        type_id = np.asarray(type_ids.arr)[gdf_out["row"] - 1, gdf_out["col"] - 1]
+        gdf_out["type_id"] = type_id.astype(np.int64)
+    gdf_out = gdf_out.drop(columns=["row", "col"])
+    # convert from kg to ton
+    gdf_out["sediment"] = np.round(gdf_out["sediment"].astype(np.float64) / 1000, 3)
     # Drop very small sink loads that round to near-zero ton values.
     gdf_out = gdf_out.loc[gdf_out["sediment"] >= 0.001].copy()
-    gdf_out = gdf_out.sort_values("sediment", ascending=False)
+    gdf_out = gdf_out.sort_values("sediment", ascending=False, kind="stable")
     gdf_out["cumsum"] = gdf_out["sediment"].cumsum()
     if gdf_out.empty:
         gdf_out["cumperc"] = pd.Series(dtype=float)
     else:
         gdf_out["cumperc"] = (gdf_out["cumsum"] / (gdf_out["sediment"].sum())) * 100
-    gdf_out = gdf_out.reset_index()
-    gdf_out.drop(columns=["index"], inplace=True)
+    gdf_out = gdf_out.reset_index(drop=True)
     gdf_out.to_file(vct_out, spatial_index="YES")
 
 
@@ -4562,7 +4136,7 @@ def couple_sedi_out_routing(vct_routing, rst_sedi_out, epsg, cols_out=None):
         see :func:`pywatemsedem.io.modeloutput.make_routing_vct`. Columns
         added:
 
-        - *sedi_out* (float): sediment carried by this specific arrow, i.e. the
+        - *sedi_out* (float): sediment carried by this specific routing vector, i.e. the
           total sediment leaving the source pixel multiplied by ``part``.
     """
     gdf_routing = gpd.read_file(vct_routing)
@@ -4577,9 +4151,9 @@ def couple_sedi_out_routing(vct_routing, rst_sedi_out, epsg, cols_out=None):
         df_sedi_out[["col", "row", "sedi_out"]], on=["col", "row"], how="left"
     )
 
-    # Each row is a single (source -> target) arrow; sedi_out on the raster is
+    # Each row is a single (source -> target) routing vector; sedi_out on the raster is
     # the total leaving the source pixel, so multiply by 'part' to get the
-    # amount carried by this arrow specifically.
+    # amount carried by this routing vector specifically.
     gdf_routing["sedi_out"] = gdf_routing["sedi_out"] * gdf_routing["part"]
 
     gdf_routing = gdf_routing.set_crs(epsg, allow_override=True)
@@ -4588,33 +4162,6 @@ def couple_sedi_out_routing(vct_routing, rst_sedi_out, epsg, cols_out=None):
         gdf_routing = gdf_routing[cols_out]
 
     return gdf_routing
-
-
-# ============================================================================
-# TODO: MODULE-LEVEL FUNCTIONS NOT YET USED BY postprocess.ipynb
-# ============================================================================
-# The following module-level functions are implemented but not called
-# (directly or indirectly) by postprocess.ipynb. These are reserved for
-# future workflow extensions or advanced use cases.
-#
-# - check_if_file_exists
-# - split_endpoints_in_raster
-# - process_filename
-# - read_filestructure
-# - get_tuple_datastructure
-# - get_filename
-# - aggregate_sedi_in_and_sedi_out_grass_strips
-# - merge_grass_strip_id_and_sedi_out_to_routing
-# - reformat_routing_grass
-# - select_and_rename_cols_grass_routing
-# - filter_grass_strips_with_prckrt
-# - merge_grass_id_to_routing
-# - get_stats_ktc
-# - get_stats_cfactor
-# - compute_netto_ero_prckrt
-# - compute_netto_ero_parcel
-# - transform_dict_netto_erosion_to_df
-# - select_routing_out_of_parcel
 
 
 def _priority_valid_mask(arr_sedi_out, nodata):
@@ -4633,1013 +4180,3 @@ def _priority_valid_mask(arr_sedi_out, nodata):
         Boolean mask of valid (non-nodata) cells.
     """
     return ~np.isnan(arr_sedi_out) if pd.isna(nodata) else arr_sedi_out != nodata
-
-
-def check_if_file_exists(full_filename, mandatory):
-    """
-    Check if the specified file exist on disk
-
-    Parameters
-    ----------
-    full_filename: str or pathlib.Path
-        File path of the to check file
-    mandatory: bool
-        Indicate whether the file is mandatory or not
-
-    Returns
-    -------
-    bool
-        File exists (True/False)
-    """
-    try:
-        f = open(full_filename)
-        f.close()
-        return True
-    except IOError:
-        if mandatory == 1:
-            msg = f"Mandatory file '{full_filename}' does not exist"
-            raise IOError(msg)
-
-        else:
-            return False
-
-
-def split_endpoints_in_raster(
-    rst_endpoints_id, rst_endpoints_in, rst_id1, rst_id2, ton=False
-):
-    """Split the endpoints raster (sewer_in WaTEM/SEDEM definition) file for each
-    endpoints id present in the endpoints_id raster.
-
-    The endpoints are split according to 1: the sewers and 2: the ditches.
-
-    Parameters
-    ----------
-    rst_endpoints_id: str or pathlib.Path
-        File path of sewer_id raster. This raster holds the values 1 and 2
-    rst_endpoints_in: str or pathlib.Path
-        File path of sewer_in raster. This raster holds the sediment transport values
-        for every pixel defined with a 1 or 2.
-    rst_id1: str of pathlib.Path
-        File path of output raster with id equal to one.
-    rst_id2: str of pathlib.Path
-        File path of output raster with id equal to two.
-    ton: bool, default False
-        Convert to ton (True)
-
-    Returns
-    -------
-    sum_id1: float
-        Total sediment load in id1
-    sum_id2: float
-        Total sediment load in id2
-
-    Note
-    ----
-    Note that sewers in WaTEM/SEDEM are endpoints in pywatemsedem, such to make a
-    distinction between sewers and ditches in pywatemsedem.
-    """
-
-    # load sewer id's and sewer in (kg per pixel)
-    arr_sewer_id, profile = load_raster(rst_endpoints_id)
-    arr_sewer_in, _ = load_raster(rst_endpoints_in)
-
-    # sewers
-    arr = np.where(arr_sewer_id == 1, arr_sewer_in, float(profile["nodata"])).astype(
-        np.float32
-    )
-    if ton:
-        arr[arr != profile["nodata"]] = arr[arr != profile["nodata"]] / 1000
-    write_arr_as_rst(arr, rst_id1, "float32", profile)
-    sum_id1 = np.sum(arr[arr != profile["nodata"]])
-
-    # ditches
-    arr = np.where(arr_sewer_id == 2, arr_sewer_in, float(profile["nodata"])).astype(
-        np.float32
-    )
-    if ton:
-        arr[arr != profile["nodata"]] = arr[arr != profile["nodata"]] / 1000
-    write_arr_as_rst(arr, rst_id2, "float32", profile)
-    sum_id2 = np.sum(arr[arr != profile["nodata"]])
-
-    return sum_id1, sum_id2
-
-
-def aggregate_sedi_in_and_sedi_out_grass_strips(df_routing_grass):
-    """
-    Compute the load in and out of a grass strips, so efficiencies can be
-    computed.
-
-    Parameters
-    ----------
-    df_routing_grass: pandas.DataFrame
-        See :func:`pywatemsedem.process_output.open_txt_routing_file`:
-
-        - *targetrow* (float): target row of pixel
-        - *targetcol* (float) target column of pixel
-        - *sedi_in* (float): incoming sediment pixel
-        - *sedi_out* (float): outgoing sediment pixel
-        - *gras_id_source* (float): grass strip id for source, -9999 if not a grass
-          strip.
-        - *gras_id_target* (float): grass strip id for target, -9999 if not a grass
-          strip.
-
-    Returns
-    -------
-    df_efficiency: pandas.DataFrame
-        Sediment load flowing in and flowing out grass strip with the columns:
-
-                - *id* (float): grass_id
-        - *sedi_in* (float): incoming sediment in grass strip
-        - *sedi_out* (float): outgoing sediment out of grass strip
-        - *eSTE* (float): estimated sediment trapping efficiency, see
-          :func:`pywatemsedem.grasstrips.estimate_ste`
-        - *sed* (float): amount of sedimentation
-
-    Notes
-    -----
-    The output uses a single grass strip identifier in column ``id``.
-    """
-
-    condition = df_routing_grass["gras_id_source"] != df_routing_grass["gras_id_target"]
-    df_sedi_out_grass = (
-        df_routing_grass.loc[condition]
-        .groupby("gras_id_source")
-        .aggregate({"sedi_out": np.sum})
-        .reset_index()
-    )
-    df_sedi_in_grass = (
-        df_routing_grass.loc[condition]
-        .groupby("gras_id_target")
-        .aggregate({"sedi_out": np.sum})
-        .reset_index()
-    )
-    df_sedi_in_grass = df_sedi_in_grass.rename(columns={"sedi_out": "sedi_in"})
-    df_npixels = (
-        df_routing_grass[["targetrow", "targetcol", "gras_id_target"]]
-        .drop_duplicates()
-        .groupby("gras_id_target")
-        .size()
-        .reset_index()
-    )
-    df_efficiency = df_sedi_in_grass[["gras_id_target", "sedi_in"]].merge(
-        df_sedi_out_grass,
-        left_on="gras_id_target",
-        right_on="gras_id_source",
-        how="outer",
-    )
-    df_efficiency["id"] = df_efficiency["gras_id_target"].combine_first(
-        df_efficiency["gras_id_source"]
-    )
-    df_efficiency = df_efficiency.drop(columns=["gras_id_target", "gras_id_source"])
-    df_efficiency[["sedi_in", "sedi_out"]] = df_efficiency[
-        ["sedi_in", "sedi_out"]
-    ].fillna(0)
-
-    df_npixels.columns = ["id", "npixels_r"]
-    df_efficiency = df_efficiency.merge(df_npixels, on="id", how="left")
-    df_efficiency["npixels_r"] = df_efficiency["npixels_r"].fillna(0)
-    df_efficiency["eSTE"] = estimate_ste(
-        df_efficiency["sedi_in"], df_efficiency["sedi_out"]
-    )
-    df_efficiency["sed"] = df_efficiency["sedi_in"] - df_efficiency["sedi_out"]
-    df_efficiency = df_efficiency[df_efficiency["id"] != -9999]
-    df_efficiency = df_efficiency[
-        ["id", "sedi_in", "sedi_out", "npixels_r", "eSTE", "sed"]
-    ]
-
-    return df_efficiency
-
-
-def merge_grass_strip_id_and_sedi_out_to_routing(
-    df_grass_strips,
-    df_sedi_out,
-    df_routing,
-):
-    """Merge the id of the grass strips and the sedi_out (also pd list-format)
-     to routing df.
-
-    Filter grass strips which are not of landuse type -6 ('weide') with 'WaTEM/SEDEM
-    perceelskaart'
-
-    Parameters
-    ----------
-    df_grass_strips: pandas.DataFrame
-        - *col* (int): col
-        - *row* (int): row
-        - *val* (int): gras_id
-
-    df_sedi_out: pandas.DataFrame
-        - *col* (int): col
-        - *row* (int): row
-        - *val* (fload): outgoing sediment
-
-    df_routing: pandas.DataFrame
-        See :func:`pywatemsedem.process_output.open_txt_routing_file`
-
-    Returns
-    -------
-    df_routing_grass_id: pandas.DataFrame
-        See :func:`pywatemsedem.process_output.open_txt_routing_file`,
-        holding columns of df_routing and additional columns:
-
-        - *gras_id_source* (int): gras_id value of the source pixel
-        - *gras_id_target1* (int): gras_id value of the target1 pixel
-        - *gras_id_target2* (int): gras_id value of the target2 pixel
-    """
-    # prepare merge
-    for i in ["source", "target1", "target2"]:
-        df_grass_strips[f"gras_id_{i}"] = df_grass_strips["val"]
-
-    for target_id in [1, 2]:
-        df_grass_strips[[f"target{target_id}row", f"target{target_id}col"]] = (
-            df_grass_strips[["row", "col"]]
-        )
-
-    # define sedout and index cols to join on
-    df_sedi_out["sedi_out"] = df_sedi_out["val"]
-    df_sedi_out = df_sedi_out.set_index(["col", "row"])
-
-    # join gras_id sources
-    df_routing_grass_id = merge_grass_id_to_routing(
-        df_routing, df_grass_strips, ["col", "row"], ["gras_id_source"]
-    )
-
-    # join sedi_out
-    df_routing_grass_id = df_routing_grass_id.join(
-        df_sedi_out[["sedi_out"]], how="left"
-    ).reset_index()
-    df_routing_grass_id = merge_grass_id_to_routing(
-        df_routing_grass_id,
-        df_grass_strips,
-        ["target1col", "target1row"],
-        ["gras_id_target1"],
-    ).reset_index()
-
-    # joint gras ids targets
-    df_routing_grass_id = merge_grass_id_to_routing(
-        df_routing_grass_id,
-        df_grass_strips,
-        ["target2col", "target2row"],
-        ["gras_id_target2"],
-    ).reset_index()
-
-    return df_routing_grass_id
-
-
-def reformat_routing_grass(df_routing_grass):
-    """Reformat the routing_gras DataFrame
-
-    Reformat the routing_gras dataframe so targets 1 and 2 are reported in
-    the same column target.
-
-    Parameters
-    ----------
-    df_routing_grass: pandas.DataFrame
-        See :func:`pywatemsedem.process_output.open_txt_routing_file`
-
-    Returns
-    -------
-    df_routing_grass_T: pandas.DataFrame
-        See :func:`pywatemsedem.process_output.open_txt_routing_file`
-
-        - *gras_id_target* (float): id of the routing target
-        - *sedi_out* (float): sediment output pixel
-
-    """
-    df_routing_grass["sedi_out1"] = (
-        df_routing_grass["sedi_out"] * df_routing_grass["part1"]
-    )
-    df_routing_grass["sedi_out2"] = df_routing_grass["sedi_out"] * (
-        1 - df_routing_grass["part1"]
-    )
-
-    df1 = select_and_rename_cols_grass_routing(df_routing_grass, 1)
-    df2 = select_and_rename_cols_grass_routing(df_routing_grass, 2)
-
-    df_routing_grass_T = pd.concat([df1, df2])
-
-    return df_routing_grass_T
-
-
-def select_and_rename_cols_grass_routing(df_routing_grass, target_id):
-    """Select and rename columns of grass strip routing geodataframe.
-
-    Parameters
-    ----------
-    df_routing_grass: pandas.DataFrame
-        See :func:`pywatemsedem.process_output.open_txt_routing_file`
-    target_id: int
-        The number of the targets, can only be 1 or 2
-
-    Returns
-    -------
-    df_routing_grass: pandas.DataFrame
-        See :func:`pywatemsedem.process_output.open_txt_routing_file`,
-        selected and renamed after target1 or target2
-    """
-
-    cols = {
-        f"target{target_id}row": "targetrow",
-        f"target{target_id}col": "targetcol",
-        f"sedi_out{target_id}": "sedi_out",
-        f"gras_id_target{target_id}": "gras_id_target",
-    }
-    cond = df_routing_grass[f"part{target_id}"] != 0
-    df_routing_grass = df_routing_grass.loc[
-        cond, ["row", "col", "gras_id_source"] + list(cols.keys())
-    ].rename(columns=cols)
-
-    return df_routing_grass
-
-
-def filter_grass_strips_with_prckrt(df_grass_strips, df_prckrt, profile_grass_strips):
-    """
-    Use the WaTEM/SEDEM 'perceelskaart' to filter grass strips (lay-over infr. and
-    river cells over gras_buffer_id)
-
-    Parameters
-    ----------
-    df_grass_strips: pandas.DataFrame
-        see
-        :func:`pywatemsedem.postprocess.merge_grass_strip_id_and_sedi_out_to_routing`
-    df_prckrt: pandas.DataFrame
-
-        - *col* (int): col
-        - *row* (int): row
-        - *val* (float): WaTEM/SEDEM perceelskaart id.
-
-    profile_grass_strips: rasterio.profiles
-        see :func:`rasterio.open`
-
-    Returns
-    -------
-    df_grass_strips: pandas.DataFrame
-        filtered data, see
-        :func:`pywatemsedem.postprocess.merge_grass_strip_id_and_sedi_out_to_routing`
-    """
-
-    df_grass_strips.loc[df_prckrt["val"] != -6, "val"] = profile_grass_strips["nodata"]
-
-    return df_grass_strips
-
-
-def merge_grass_id_to_routing(df_routing, df_grass_strips, cols, field):
-    """
-    Merge the gras_id with the source, target1 and target2 pixels
-
-    Parameters
-    ----------
-    df_routing: pandas.DataFrame
-        See :func:`pywatemsedem.process_output.open_txt_routing_file`
-    df_grass_strips: pandas.DataFrame
-        See :func:
-        `pywatemsedem.postprocess.merge_grass_strip_id_and_sedi_out_to_routing`
-    cols: list
-        Cols to consider for join
-    field: str
-        Column to use of df_grass_strips to do join
-
-    Returns
-    -------
-    df_routing_merged: pandas.DataFrame
-        See :func:`pywatemsedem.process_output.open_txt_routing_file` with
-
-        TO DO
-
-    """
-    df_routing = df_routing.set_index(cols)
-    df_grass_strips = df_grass_strips.set_index(cols)
-    df_routing_merged = df_routing.join(df_grass_strips[field], how="left")
-
-    return df_routing_merged
-
-
-def get_stats_ktc(rst_ktc, rst_prckrt):
-    """Get statistics ktc-raster for specific land-uses
-
-    The mean and  standard deviation of the ktc raster is computed,
-    for the lande-use 'agriculture' and 'grass strips'.
-
-    Parameters
-    ----------
-    rst_ktc: str or pathlib.Path
-        File path of ktc raster.
-    rst_prckrt: str or pathlib.Path
-        File path WaTEM/SEDEM 'perceelskaart' raster
-
-    Returns
-    -------
-    output: dictionary
-        Dictionary with statistics of ktc for all agriculture and grass strip (gs)
-        pixels. Keys:
-
-        - *mean_ktc_agr* (float): mean ktc value of all agriculture pixels.
-        - *std_ktc_agr* (float): standard deviation of all agriculture pixels.
-        - *mean_ktc_gs* (float): median ktc value of all grass strip pixels.
-        - *std_ktc_gs* (float): standard deviation of all grass strip pixels.
-    """
-    output = {}
-
-    arr_prckrt, _ = load_raster(rst_prckrt)
-    arr_ktc, _ = load_raster(rst_ktc)
-
-    cond = arr_prckrt > 0
-    output["mean_ktc_agr"] = np.median(arr_ktc[cond]) if np.sum(cond) != 0 else np.nan
-    output["std_ktc_agr"] = np.std(arr_ktc[cond]) if np.sum(cond) != 0 else np.nan
-
-    cond = arr_prckrt == -6
-    output["mean_ktc_gs"] = np.mean(arr_ktc[cond]) if np.sum(cond) != 0 else np.nan
-    output["std_ktc_gs"] = np.std(arr_ktc[cond]) if np.sum(cond) != 0 else np.nan
-
-    return output
-
-
-def get_stats_cfactor(rst_cfactor, rst_prckrt):
-    """Get statistics ktc-raster for specific land-uses
-
-    The mean and standard deviation of the cfactor raster is computed,
-    for the lande-use 'agriculture' and 'grass strips.
-
-    Parameters
-    ----------
-    rst_cfactor: str or pathlib.Path
-        File path of ktc raster.
-    rst_prckrt: str or pathlib.Path
-        File path of WaTEM/SEDEM 'perceelskaart' raster
-
-    Returns
-    -------
-    output: dictionary
-        Dictionary with statistics of ktc for all agriculture and grass strip (gs)
-        pixels. Keys:
-
-        - *mean_cfactor_agr* (float): mean ktc value of all agriculture pixels.
-        - *std_cfactor_agr* (float): standard deviation of all agriculture pixels.
-        - *mean_cfactor_gs* (float): median ktc value of all grass strip pixels.
-        - *std_cfactor_gs* (float): standard deviation of all grass strip pixels.
-    """
-    output = {}
-
-    arr_prckrt, _ = load_raster(rst_prckrt)
-    arr_ktc, _ = load_raster(rst_cfactor)
-
-    cond = arr_prckrt > 0
-    output["mean_cfactor_agr"] = np.mean(arr_ktc[cond]) if np.sum(cond) != 0 else np.nan
-    output["std_cfactor_agr"] = np.std(arr_ktc[cond]) if np.sum(cond) != 0 else np.nan
-
-    cond = arr_prckrt == -6
-    output["mean_cfactor_gs"] = np.mean(arr_ktc[cond]) if np.sum(cond) != 0 else np.nan
-    output["std_cfactor_gs"] = np.std(arr_ktc[cond]) if np.sum(cond) != 0 else np.nan
-
-    return output
-
-
-def compute_netto_erosion_parcels(
-    rst_prckrt,
-    rst_watereros,
-    rst_parcels_ids,
-    resolution=20,
-    fmap="results",
-    flag_write=False,
-    flag_join_vct_parcels=True,
-):
-    """Calculates the netto erosion for every parcel.
-
-    Computes the netto erosion for every parcel by identifying the pixels
-    netto erosion in a parcel and summing up these values. Netto erosion
-    values are defined in the watereros raster, in which netto erosion is
-    defined as a negative number, and netto deposition is defined as a
-    positive number. Only negative numbers are considered for the
-    computation of netto erosion.
-
-    Parameters
-    ----------
-    rst_prckrt: string or pathlib.Path
-        File path of the WaTEM/SEDEM modelinput perceelskaart, note that the
-        parcels_ids are limited by int16 (for WaTEM/SEDEM Pascal)
-    rst_watereros: string or pathlib.Path
-        File path of the WaTEM/SEDEM modelouput watereros map
-    rst_parcels_ids: string or pathlib.Path
-        File path of the rasterfile holding the parcels_ids, not limited by
-        int16
-    resolution: int, default 20
-    fmap: str, optional, default 'results'
-        Output map
-    flag_write: bool, default False
-        Flag to indicate whether results should be written to disk
-    flag_join_vct_parcels: bool, default True
-        Join the results to the parcel shapefile.
-
-    Returns
-    -------
-    df_netto_erosion: pandas.DataFrame
-        DataFrame holding statistics for every parcel with the columns:
-
-        - *sum_netto_erosion* (float): total netto erosion (ton/pixel/year)
-        - *average_netto_erosion* (float): mean netto erosion (ton/ha/year)
-        - *std_dev_netto_erosion* (float): standard deviation netto erosion
-          (kg/pixel/year)
-        - *arr_parcel* (float): area of parcel (ha)
-
-    Note
-    ----
-    1. Two rasters of the WaTEM/SEDEM perceelskaart are feeded to this function. The
-    first one is a int16, the other is float64. The float64 parcel id's are
-    used over the int16, because they go higher in maximum value. This is
-    relevant for doing the analysis on large catchments.
-
-    2. For details on the computation of netto erosion per parcel, see
-    :func:`pywatemsedem.postprocess.compute_netto_ero_prckrt`
-    """
-
-    # make output dir
-    fmap = Path(fmap)
-    fmap.mkdir(parents=True, exist_ok=True)
-
-    # load data
-    arr_prckrt, profile = load_raster(rst_prckrt)
-    arr_parcels_ids, _ = load_raster(rst_parcels_ids)
-    arr_watereros, _ = load_raster(rst_watereros)
-
-    # compute netto erosion arr with statistics per parcel
-    dict_netto_ero = compute_netto_ero_prckrt(
-        arr_prckrt, arr_watereros, arr_parcels_ids, resolution
-    )
-
-    # transform to dataframe and write to disk
-    df_netto_erosion = transform_dict_netto_erosion_to_df(dict_netto_ero)
-
-    if flag_join_vct_parcels:
-        rst_parcels_ids = Path(rst_parcels_ids)
-        vct_prcln = rst_parcels_ids.parents[0] / (str(rst_parcels_ids.stem) + ".shp")
-        gdf_prcln = gpd.read_file(vct_prcln)
-        gdf_prcln = gdf_prcln.merge(
-            df_netto_erosion, left_on="NR", right_on="prc_id", how="left"
-        )
-    else:
-        gdf_prcln = None
-    if flag_write:
-        txt_out = fmap / ("netto_erosion.csv")
-        df_netto_erosion.to_csv(txt_out)
-        if flag_join_vct_parcels:
-            vct_out = fmap / "netto_erosion_parcels.shp"
-            gdf_prcln.to_file(vct_out, spatial_index="YES")
-
-    return df_netto_erosion, gdf_prcln
-
-
-def compute_netto_ero_prckrt(arr_prckrt, arr_watereros, arr_parcels_ids, resolution):
-    """Calculates the netto erosion for every parcel.
-
-    Compute the netto erosion for all parcels defined in the parcel raster.
-
-        - Set all pixels where sedimentation (arr_watereros>0) in arr_prckrt
-          occurs to zero.
-        - Identify all pixels in arr_prckrt with the same parcel id.
-        - Compute the sum, mean and standerd deviation of the netto erosion is
-          computed for all selected pixels (only where erosion occurs) in the
-          considered parcel.
-
-    Parameters
-    ----------
-    arr_prckrt: numpy.ndarray
-        WaTEM/SEDEM modelinput perceelskaart
-    arr_watereros: numpy.ndarray
-        WaTEM/SEDEM modelouput watereros map
-    arr_parcels_ids: numpy.ndarray
-        Array of raster format of parcels shapefile
-    resolution: int
-        Raster resolution
-
-    Returns
-    -------
-    dict_netto_ero: dict
-        {key:value} = {parcel_id:lst_statistics}
-
-        - parcel id: int
-        - lst_statistics: list containing of the following elements:
-
-            - *total_netto_erosion* (float): total netto erosion (
-              ton/pixel/year)
-            - *mean_netto_erosion* (float): mean netto erosion (ton/ha/year)
-            - *std_dev_netto_erosion* (float): standard deviation netto
-              erosion (kg/pixel/year)
-            - *arr_parcel* (float): area of parcel (ha)
-
-    Note
-    ----
-
-    1. The watereros raster defines netto erosion and deposition. There are two cases
-       that exist:
-
-        - The total available sediment :math:`S_A` is smaller (or equal)
-          than the transport capacity :math:`TC`. In this case **netto erosion** will
-          occur at the rate of the mean annual soil rate (computed by RUSLE).
-        - The available sediment :math:`S_A` is larger than the transport capacity
-          :math:`TC`. If
-          the incoming sediment :math:`S_i` is higher than :math:`TC` than
-          **netto deposition** will
-          occur :math:`S_i-TC`. If the :math:`S_i` is lower than :math:`TC` than
-          **netto erosion** will occur at :math:`TC-S_i`
-
-    2. The id's of the percelen raster is used to loop, and not the id's in the
-    WaTEM/SEDEM perceelskaart. This format is used, as the end product should make
-    statements on the level of parcels raster and not the 'WaTEM/SEDEM
-    perceelskaart' (the parcels raster differs from the WaTEM/SEDEM perceelskaart,
-    in the way it only contains information of parcels, and not other land
-    covers).
-    """
-    prc_ids = np.unique(arr_parcels_ids)
-    dict_netto_ero = {}
-
-    condition_1 = np.ones(arr_prckrt.shape, dtype=bool)
-    for i in [-6, -5, -2, -1]:
-        condition_1 = np.where(arr_prckrt == i, False, condition_1)
-
-    for prc_id in prc_ids:
-        if prc_id != 0:
-            # extract all forest, agriculture and grass land pixels
-            condition = np.logical_and(arr_parcels_ids == prc_id, condition_1)
-
-            arr_netto_ero_parcel = arr_watereros[condition]
-            arr_netto_ero_parcel = np.where(
-                arr_netto_ero_parcel < 0, arr_netto_ero_parcel, 0
-            )
-            if len(arr_netto_ero_parcel) > 0:
-                dict_netto_ero[prc_id] = compute_netto_ero_parcel(
-                    arr_netto_ero_parcel, resolution
-                )
-    return dict_netto_ero
-
-
-def compute_netto_ero_parcel(arr_netto_erosion_parcel, resolution):
-    """Compute netto erosion for one parcel.
-
-    Compute the netto erosion for one parcel (only zero or non negative
-    values). Negative values imply that no erosion or net deposition occurs.
-
-    Parameters
-    ----------
-    arr_netto_erosion_parcel: numpy.ndarray
-        Numpy array with netto erosion values (<=0) for pixels of one parcel
-    resolution: int
-
-    Returns
-    -------
-    list
-        List with total, mean, std dev netto erosion for array, and area of
-        the array
-
-    Note
-    ----
-
-    1. The formula for the netto erosion per parcel (:math:`NE_{parcel}`) is
-    the following
-
-    .. math::
-
-        NE_{parcel} = (1/n) sum_i^n (NE_i)/res^2
-
-    with:
-        - :math:`NE_i`: netto erosion for pixel :math:`i` (:math:`n` pixels in
-          parcel) (ton/year). This netto erosion is derived from the watereros
-          raster, in which positive values (deposition) are set to zero.
-        - :math:`res`: model resulution (m).
-
-    2. The array arr_netto_erosion_parcel can only contain non-positive
-    numbers, as it only takes into account netto erosion.
-    """
-    if np.sum(arr_netto_erosion_parcel > 0) > 0:
-        msg = (
-            "Netto erosion parcels array contains positive values, this is"
-            "not possible. Please redefine the netto erosion parcels array."
-        )
-        raise ValueError(msg)
-
-    # kg/cell/year to ton/cell/year
-    total_netto_erosion = np.sum(arr_netto_erosion_parcel) / 1000.0
-    # kg/cel/year to ton/ha/year
-    mean_netto_erosion = (
-        np.mean(arr_netto_erosion_parcel) * 100.0**2 / resolution**2 / 1000.0
-    )
-    # kg/cell
-    std_dev_netto_erosion = np.std(arr_netto_erosion_parcel)
-
-    # compute area of parcel (ha)
-    area = len(arr_netto_erosion_parcel.flatten()) / 100.0**2
-    area_parcel = area * resolution**2
-
-    return [total_netto_erosion, mean_netto_erosion, std_dev_netto_erosion, area_parcel]
-
-
-def transform_dict_netto_erosion_to_df(dict_netto_ero):
-    """
-    Transform dictionary of netto erosion to a pandas dataframe format
-
-    Parameters
-    ----------
-    dict_netto_ero: dict
-        {key:value} = {parcel_id:lst_statistics}
-
-        - parcel id: int
-        - lst_statistics: list containing of the following elements:
-
-            - *total_netto_erosion* (float): total netto erosion (
-              ton/pixel/year)
-            - *mean_netto_erosion* (float): mean netto erosion (ton/ha/year)
-            - *std_dev_netto_erosion* (float): standard deviation netto
-              erosion (kg/pixel/year)
-            - *arr_parcel* (float): area of parcel (ha)
-
-    Returns
-    -------
-    df_netto_erosion: pandas.DataFrame
-        Holding statistics for every parcel according to dict_netto_ero
-    """
-
-    lst_columns = [
-        "sum_netto_erosion",
-        "average_netto_erosion",
-        "std_dev_netto_erosion",
-        "area_parcel",
-    ]
-    df_netto_erosion = pd.DataFrame.from_dict(
-        dict_netto_ero, orient="index", columns=lst_columns
-    )
-    df_netto_erosion.index.name = "prc_id"
-
-    return df_netto_erosion
-
-
-def process_filename(
-    fmap_results, subfolder, filename, extension, arguments, arguments_input
-):
-    """
-    Format full filename
-
-    Parameters
-    ----------
-    fmap_results: str or pathlib.Path
-        Folder path where pywatemsedem (scenario_x) input and output is saved
-    subfolder: str or pathlib.Path
-        Folder path in which a specific file 'filename' (relative path) resides
-    filename:  str or pathlib.Path
-        File path (without full path, without extension, with string
-        formatting %)
-    extension: str or pathlib.Path
-        Extension of the file
-    arguments: str or pathlib.Path
-        Argument for the string formatting of filename
-    arguments_input: dict
-        Holding the {"year":year, "scenario": scenario, "catchment_name":
-        catchment_name}
-
-    Returns
-    -------
-    full_filename: pathlib.Path
-        Full filename (absolute path, with filled in string formatting)
-
-    Note
-    ----
-    String formatting in the code is done with '%' as the filename variable changes of
-    content and is not accesable with f-strings.
-    """
-    if arguments == "":
-        filename = filename
-    else:
-        year = arguments_input["year"]
-        scenario = arguments_input["scenario"]
-        catchment_name = arguments_input["catchment_name"]
-        if arguments == "year, catchment, scenario":
-            filename = filename % (year, catchment_name, scenario)
-        elif arguments == "catchment":
-            filename = filename % (catchment_name)
-        elif arguments == "catchment, scenario":
-            filename = filename % (catchment_name, scenario)
-        else:
-            if arguments != "":
-                msg = f"Argument {arguments} not found in if/else-clause."
-                raise Exception(msg)
-
-    if subfolder != "main":
-        if subfolder == "year":
-            subfolder = (
-                str(arguments_input["year"]) if "year" in arguments_input else "none"
-            )
-        full_filename = Path(fmap_results, subfolder, filename + "." + extension)
-    else:
-        full_filename = Path(fmap_results, filename + "." + extension)
-
-    return full_filename
-
-
-def read_filestructure(txt_filestructure=None, sep=","):
-    """Read the pywatemsedem filestructure flanders file containing an overview of the
-    files used for pywatemsedem flanders.
-
-    The filestructure contains information on files written on disk by pywatemsedem.
-    This file is used by the :class:`pywatemsedem.core.postprocess.PostProcess` object
-    and :class:`pywatemsedem.core.merge_scenarios.SpatialMergeScenarios`.
-
-    The filestructure pywatemsedem file can be used for to regenerate the filenames
-    in a ``scenario_x`` folder without having to have the pywatemsedem objects loaded in
-    memory (i.e. handy for starting a PostProcess instance from any simulation).
-
-    Parameters
-    ----------
-    txt_filestructure : str or pathlib.Path, default None
-        File path of table holding all data files/folder path references used in
-        pywatemsedem flanders.
-    sep : str, default ","
-        Delimiter of the text file.
-
-    Returns
-    -------
-    df_filestructure_flanders: pandas.DataFrame
-
-        - *tag_variable* (str): unique tag used in code to identify file.
-        - *prefix_variable* (str): prefix used for unique tag (depending on whether
-          the file is a raster, text file, vector).
-        - *folder* (str): subfolder in which file can be found in scenario.
-        - *filename* (str): filename without specified arguments
-        - *argument* (str): arguments such as year (int), catchment name (str),
-          scenario label (str)
-        - *extension* (str): extension of the file.
-        - *mandatory* (int): indicate whether file is a mandatory file to run
-          WaTEM/SEDEM.
-        - *condition* (str): indicates whether presence of file is related to a
-          WaTEM/SEDEM option.
-        - *default_value* (float): default value (only for rasters)
-        - *generate_nodata* (int): indicate whether a file must be made replacing 0's
-          to nan.
-        - *postprocess* (int): use generating for postprocessing.
-        - *consider__* (int): state whether the file has to be loaded (0) or has to be
-          generated (1).
-
-    Note
-    ----
-    1. When no text data set file is defined, than the default defined in this package
-       is used.
-    2. Although the filestructure applies to pywatemsedem flanders, it is defined in the
-       pywatemsedem postprocess.py core function, as the postprocess.py script contains
-       many functionalities only coupled to flanders.
-
-    Example
-    -------
-    An example of how the filesystem file can be used in the pywatemsedem code is given
-    below. Assume that you have a pywatemsedem process and model run in
-    ``molenbeek/scenario_1``. For example, if you wish to assign the filename of the
-    buffers raster file in the ``modeloutput`` subfolder of ``scenario_1`` to a
-    variable in pywatemsedem, you can use it as (using pathlib.Path module):
-
-    .. code-block:: python
-
-        dict_filenames = {}
-        dict_filename[f"{prefix}_{tag_variable}"] = Path("molenbeek") / scenario_1 /
-        f"{folder}" / (filename%argument + "." + extension)
-
-    This way, automated filename reconstruction can be guided by the use of this table.
-    """
-    if txt_filestructure is None:
-        ds = package_resource(["data"], "postprocess_files.csv")
-    else:
-        ds = txt_filestructure
-
-    df_filestructure_flanders = pd.read_csv(ds, sep=sep)
-
-    cols = {
-        "tag_variable",
-        "prefix_variable",
-        "folder",
-        "filename",
-        "argument",
-        "extension",
-        "mandatory",
-        "condition",
-        "default_value",
-        "generate_nodata",
-        "postprocess",
-        "consider__",
-    }
-    if not cols.issubset(df_filestructure_flanders.columns):
-        msg = f"DataFrame should contain {', '.join(cols)}."
-        raise KeyError(msg)
-
-    df_filestructure_flanders["condition"] = df_filestructure_flanders[
-        "condition"
-    ].fillna("")
-    df_filestructure_flanders["argument"] = df_filestructure_flanders[
-        "argument"
-    ].fillna("")
-    df_filestructure_flanders = df_filestructure_flanders[
-        df_filestructure_flanders["consider__"] == 1
-    ]
-
-    return df_filestructure_flanders
-
-
-def get_tuple_datastructure(df_datastructure_files, index):
-    """Get one record of filestruture
-
-    Parameters
-    ----------
-    df_datastructure_files: pandas.DataFrame
-        See :func:`pywatemsedem.core.postprocess.read_filestructure_flanders`
-    index :
-
-    Returns
-    -------
-    f: tuple
-        with "folder", "filename", "extension", "argument", "mandatory",
-        "condition"
-    """
-    f = tuple(
-        df_datastructure_files.loc[
-            index,
-            [
-                "folder",
-                "filename",
-                "extension",
-                "argument",
-                "mandatory",
-                "condition",
-            ],
-        ].to_list()
-    )
-
-    return f
-
-
-def get_filename(df_datastructure_files, index, subfolder, year, simulations, scenario):
-    """
-    Get filename from datastructure with year, simulation and scenario
-
-    Parameters
-    ----------
-    df_datastructure_files: pandas.DataFrame
-        See :func:`pywatemsedem.core.postprocess.read_filestructure_flanders`
-    index: any series index
-        index of position dataframe
-    subfolder: str
-        subfolder
-    year: int
-        year of the simulation
-    simulations:
-        name of the simulation, usually catchment name
-    scenario: str
-        scenario tag
-
-    Returns
-    -------
-    filename : pathlib.Path
-        specific filename
-    mandatory : int
-        indicates wheter a file is mandatory or not
-    """
-    g = get_tuple_datastructure(df_datastructure_files, index)
-
-    argument_inputs = {
-        "year": year,
-        "catchment_name": simulations,
-        "scenario": scenario,
-    }
-
-    filename = process_filename(
-        subfolder / f"scenario_{scenario}",
-        g[0],
-        g[1],
-        g[2],
-        g[3],
-        argument_inputs,
-    )
-
-    mandatory = g[-2]
-
-    return filename, mandatory
-
-
-def select_routing_out_of_parcel(gdf_routing):
-    """Select routing vectors defined over borders parcel
-
-    Only select the routing vector which cross the parcel border.
-
-    Parameters
-    ----------
-    gdf_routing: geopandas.GeoDataFrame
-        Loaded routing vector file (with or without sedi_out coupled to it).
-        See :func:`pywatemsedem.io.modeloutput.make_routing_vct`
-
-    Returns
-    -------
-    gdf_routing: geopandas.GeoDataFrame
-        Selected routing vector file (with or without sedi_out coupled to it).
-        See :func:`pywatemsedem.io.modeloutput.make_routing_vct`
-    """
-    cond = gdf_routing["lnduSource"] != gdf_routing["lnduTarg"]
-    gdf_routing = gdf_routing.loc[cond]
-    cond = (gdf_routing["lnduSource"] > 0) & (
-        gdf_routing["lnduTarg"] != np.max(gdf_routing["lnduSource"])
-    )
-    gdf_routing = gdf_routing.loc[cond]
-
-    return gdf_routing
