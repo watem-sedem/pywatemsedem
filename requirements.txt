@@ -76,7 +76,7 @@ python-dotenv==1.2.3
     # via pywatemsedem (setup.py)
 pytz==2026.4
     # via pandas
-rasterio==1.5.0
+rasterio==1.5.2
     # via pywatemsedem (setup.py)
 scikit-learn==1.9.1
     # via pywatemsedem (setup.py)
