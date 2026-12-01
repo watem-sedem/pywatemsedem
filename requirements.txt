@@ -38,7 +38,7 @@ kiwisolver==1.5.1
     # via matplotlib
 matplotlib==3.11.2
     # via pywatemsedem (setup.py)
-numpy==2.5.4
+numpy==2.5.5
     # via
     #   contourpy
     #   geopandas
