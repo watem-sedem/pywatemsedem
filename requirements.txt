@@ -68,7 +68,7 @@ pyparsing==3.3.3
     #   rasterio
 pyproj==3.8.0
     # via geopandas
-python-dateutil==3.0.0
+python-dateutil==4.0.0
     # via
     #   matplotlib
     #   pandas
