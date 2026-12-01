@@ -74,7 +74,7 @@ python-dateutil==3.0.0
     #   pandas
 python-dotenv==1.2.3
     # via pywatemsedem (setup.py)
-pytz==2026.4
+pytz==2026.6
     # via pandas
 rasterio==1.5.0
     # via pywatemsedem (setup.py)
