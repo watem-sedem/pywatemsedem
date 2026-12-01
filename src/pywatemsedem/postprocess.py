@@ -18,6 +18,7 @@ from pywatemsedem.geo.utils import (
     raster_array_to_pandas_dataframe,
     write_arr_as_rst,
 )
+from pywatemsedem.geo.vectors import delete_vector, infer_id_column
 from pywatemsedem.grasstrips import estimate_ste
 from pywatemsedem.io.modelinput import Modelinput
 from pywatemsedem.io.modeloutput import (
@@ -75,14 +76,12 @@ class PostProcess(Factory):
         # DATA
         self._routing_non_river = None
         self._routing_river = None
-        self._routing_non_sinks = None
         self._routing_pits = None
         self._vct_routing_pits = None
         self._vct_routing = None
         self._vct_routing_missing = None
         self._vct_routing_non_river = None
         self._vct_routing_river = None
-        self._vct_routing_non_sinks = None
         self._vct_routing_outside_catchment = None
         self._vct_sedi_export = None
         self._vct_river = None
@@ -180,7 +179,7 @@ class PostProcess(Factory):
             flag_clip=False,
         )
         if ensure_internal_id:
-            self._ensure_vector_id_column(vector_obj)
+            vector_obj.ensure_id_column()
 
         if init_subcatchments:
             vector_obj.vct_subcatchments = None
@@ -188,56 +187,6 @@ class PostProcess(Factory):
         setattr(self, attr_name, vector_obj)
 
         self._attach_vector_plot(vector_obj)
-
-    def _ensure_id_column_on_gdf(self, gdf):
-        """Ensure a GeoDataFrame has an integer ``id`` column.
-
-        Parameters
-        ----------
-        gdf : geopandas.GeoDataFrame
-            Input GeoDataFrame to check and potentially modify.
-
-        Returns
-        -------
-        tuple
-            ``(modified_gdf, changed)`` where ``changed`` indicates whether
-            the ``id`` column was added.
-        """
-        if "id" in gdf.columns:
-            return gdf, False
-
-        gdf = gdf.copy()
-        if gdf.empty:
-            gdf["id"] = pd.Series(dtype=np.int64)
-        else:
-            gdf["id"] = np.arange(1, len(gdf) + 1, dtype=np.int64)
-        return gdf, True
-
-    def _ensure_vector_id_column(self, vector_obj, persist=True):
-        """Ensure an in-memory vector object always exposes an ``id`` column.
-
-        Parameters
-        ----------
-        vector_obj : object
-            Vector object with a ``geodata`` GeoDataFrame attribute.
-        persist : bool, default True
-            If ``True`` and the ``id`` column was added, write the updated
-            vector to disk.
-        """
-        if vector_obj is None or not hasattr(vector_obj, "geodata"):
-            return
-
-        gdf = vector_obj.geodata
-        if gdf is None:
-            return
-
-        gdf, changed = self._ensure_id_column_on_gdf(gdf)
-        vector_obj.geodata = gdf
-
-        if changed and persist and hasattr(vector_obj, "file_path") and not gdf.empty:
-            vector_path = Path(vector_obj.file_path)
-            self._unlink_vector_dataset(vector_path)
-            gdf.to_file(vector_path, spatial_index="YES")
 
     @property
     def routing_non_river(self):
@@ -302,53 +251,6 @@ class PostProcess(Factory):
         )
 
     @property
-    def routing_non_sinks(self):
-        """Return the routing table without river or sewer routing."""
-        if self._routing_non_sinks is None:
-            self.remove_sink_routing()
-        return self._routing_non_sinks
-
-    def remove_sink_routing(self):
-        """Remove river and sewer routing from routing file.
-
-        Sediment that reaches a river or a sewer pixel does not continue
-        draining onward from there, so both are treated as sinks: routing
-        rows sourced from either are removed, on top of what
-        :meth:`remove_river_routing` already removes.
-        """
-        # Identify the rows and columns of the routing file that are river
-        # routing (lnduSource == -1).
-        rows, cols = np.where(self.modelinput.compositelanduse.arr == -1)
-        river_coords = set(zip(rows + 1, cols + 1))
-
-        # Identify the rows and columns of the routing file that are sewer
-        # routing (non-zero, valid sewer_in cells).
-        arr_sewer_in = self.modeloutput.sewer_in.arr
-        nodata = self.rp.nodata
-        if pd.isna(nodata):
-            sewer_mask = ~np.isnan(arr_sewer_in) & (arr_sewer_in != 0)
-        else:
-            sewer_mask = (arr_sewer_in != nodata) & (arr_sewer_in != 0)
-        sewer_rows, sewer_cols = np.where(sewer_mask)
-        sewer_coords = set(zip(sewer_rows + 1, sewer_cols + 1))
-
-        # Remove these rows and columns from the routing file
-        df = self.modeloutput.routing.copy()
-        to_remove = river_coords | sewer_coords
-        df_filtered = df[~df[["row", "col"]].apply(tuple, axis=1).isin(to_remove)]
-
-        self._routing_non_sinks = df_filtered.copy()
-
-        self._routing_non_sinks.file_path = (
-            self.postprocessing_folder / "routing_non_sinks.txt"
-        )
-        self._routing_non_sinks.to_csv(
-            self._routing_non_sinks.file_path,
-            sep="\t",
-            index=False,
-        )
-
-    @property
     def routing_pits(self):
         """Return the routing pits raster.
 
@@ -378,7 +280,7 @@ class PostProcess(Factory):
         """Make a raster with the pits in the routing.
 
         A pit is a pixel in the model domain that is not the source of any
-        routing arrow in ``self.modeloutput.routing``: the water and sediment
+        routing vector in ``self.modeloutput.routing``: the water and sediment
         flowing into a pit do not drain onward. River pixels, sewer pixels
         (non-zero ``self.modeloutput.sewer_in``) and outlet pixels
         (``self.modelinput.outlet``, if available) are sinks by design and are
@@ -405,7 +307,7 @@ class PostProcess(Factory):
         else:
             in_domain = arr_mask != nodata
 
-        # pixels that are the source of a routing arrow (routing is 1-based)
+        # pixels that are the source of a routing vector (routing is 1-based)
         df_routing = self.modeloutput.routing
         source_rows = df_routing["row"].to_numpy() - 1
         source_cols = df_routing["col"].to_numpy() - 1
@@ -501,7 +403,7 @@ class PostProcess(Factory):
         gdf = gdf.sort_values("id").reset_index(drop=True)
 
         vct_out = self.postprocessing_folder / "routing_pits.shp"
-        self._unlink_vector_dataset(vct_out)
+        delete_vector(vct_out)
         gdf.to_file(vct_out, spatial_index="YES")
         return vct_out
 
@@ -535,8 +437,8 @@ class PostProcess(Factory):
             "vct_routing",
         )
 
-    def _finalize_routing_vct(self, file_path):
-        """Couple ``sedi_out`` onto a freshly SAGA-written routing vector.
+    def _add_sedi_out_to_routing_vct(self, file_path):
+        """Add a ``sedi_out`` column to a freshly SAGA-written routing vector.
 
         Reads the SAGA output once via :func:`couple_sedi_out_routing`
         (which also resolves the CRS, so no separate read/set_crs/write
@@ -568,7 +470,7 @@ class PostProcess(Factory):
 
         Sediment output values from ``modeloutput.sedi_out`` are coupled
         to each routing line via :func:`couple_sedi_out_routing`, adding the
-        ``sedi_out`` column (sediment carried by this specific arrow).
+        ``sedi_out`` column (sediment carried by this specific routing vector).
 
         Parameters
         ----------
@@ -597,7 +499,7 @@ class PostProcess(Factory):
             tile_number=tile_number,
         )
 
-        return self._finalize_routing_vct(file_path)
+        return self._add_sedi_out_to_routing_vct(file_path)
 
     @property
     def vct_routing_missing(self):
@@ -640,7 +542,7 @@ class PostProcess(Factory):
     def make_routing_missing_vct(self, extent=None, tile_number=None, tag=""):
         """Make a routing missing vector file based on routing missing file
 
-        Same column enrichment as :meth:`make_routing_vct`: a per-arrow
+        Same column enrichment as :meth:`make_routing_vct`: a per-routing-vector
         ``sedi_out`` column derived from ``modeloutput.sedi_out``.
 
         Parameters
@@ -670,7 +572,7 @@ class PostProcess(Factory):
             tile_number=tile_number,
         )
 
-        return self._finalize_routing_vct(file_path)
+        return self._add_sedi_out_to_routing_vct(file_path)
 
     @property
     def vct_routing_non_river(self):
@@ -726,63 +628,7 @@ class PostProcess(Factory):
             tile_number=tile_number,
         )
 
-        return self._finalize_routing_vct(file_path)
-
-    @property
-    def vct_routing_non_sinks(self):
-        """Return the non-sinks (non-river, non-sewer) routing vector object.
-
-        If the vector does not exist yet, it is created via
-        :meth:`make_routing_non_sinks_vct`.
-        """
-        if self._vct_routing_non_sinks is None:
-            self.vct_routing_non_sinks = self.make_routing_non_sinks_vct()
-        return self._vct_routing_non_sinks
-
-    @vct_routing_non_sinks.setter
-    def vct_routing_non_sinks(self, vector_input):
-        """Set the non-sinks routing vector object from a file path."""
-        self._set_vector_from_input(
-            vector_input,
-            "_vct_routing_non_sinks",
-            "LineString",
-            "vct_routing_non_sinks",
-        )
-
-    def make_routing_non_sinks_vct(self, extent=None, tile_number=None, tag=""):
-        """Make a routing vector file that excludes river and sewer routing.
-
-        Uses :attr:`routing_non_sinks` as input. Sediment output values from
-        ``modeloutput.sedi_out`` are coupled to each routing line via
-        :func:`couple_sedi_out_routing`, adding the ``sedi_out`` column.
-
-        Parameters
-        ----------
-        extent: list
-            list holding value of extent to consider, xmin,ymin,xmax,ymax
-        tile_number: int
-            id of tile
-        tag: str
-            tag to add to filename
-
-        Returns
-        -------
-        file_path: pathlib.Path
-            Path to the created routing vector shapefile.
-        """
-        txt_routing = self.routing_non_sinks.file_path
-        file_path = self.postprocessing_folder / (txt_routing.stem + tag + ".shp")
-
-        make_routing_vct_saga(
-            txt_routing,
-            self.modelinput.compositelanduse.file_path,
-            file_path,
-            self.rp.gdal_profile,
-            extent=extent,
-            tile_number=tile_number,
-        )
-
-        return self._finalize_routing_vct(file_path)
+        return self._add_sedi_out_to_routing_vct(file_path)
 
     @property
     def vct_routing_river(self):
@@ -838,11 +684,11 @@ class PostProcess(Factory):
             tile_number=tile_number,
         )
 
-        return self._finalize_routing_vct(file_path)
+        return self._add_sedi_out_to_routing_vct(file_path)
 
     @property
     def vct_routing_outside_catchment(self):
-        """Return the vector of routing arrows leaving the catchment.
+        """Return the vector of routing vectors leaving the catchment.
 
         If the vector does not exist yet, it is created via
         :meth:`select_routing_to_outside_catchment`.
@@ -864,7 +710,7 @@ class PostProcess(Factory):
         )
 
     def select_routing_to_outside_catchment(self):
-        """Select the routing arrows that leave the catchment (``lnduTarg == 0``).
+        """Select the routing vectors that leave the catchment (``lnduTarg == 0``).
 
         Uses :attr:`vct_routing` as input, so it must already have
         ``sedi_out`` (and ``lnduTarg``) coupled onto it.
@@ -1029,8 +875,8 @@ class PostProcess(Factory):
         gdf_segments = gpd.read_file(vct_river_topology)[["line_id", "geometry"]]
         gdf_segments = gdf_segments.rename(columns={"line_id": "id"})
         gdf_segments["id"] = gdf_segments["id"].astype(np.int64)
-        self._unlink_vector_dataset(vct_river_clipped)
-        self._unlink_vector_dataset(vct_river_topology)
+        delete_vector(vct_river_clipped)
+        delete_vector(vct_river_topology)
 
         # convert from kg to tonnes
         sediment = np.round(
@@ -1049,7 +895,7 @@ class PostProcess(Factory):
         gdf_segments = gdf_segments.reset_index(drop=True)
 
         vct_out = self.postprocessing_folder / "SediExport_segments.shp"
-        self._unlink_vector_dataset(vct_out)
+        delete_vector(vct_out)
         gdf_segments.to_file(vct_out, spatial_index="YES")
         return vct_out
 
@@ -1395,13 +1241,7 @@ class PostProcess(Factory):
             raise ValueError(msg)
 
         vct_poi = self.postprocessing_folder / Path(filename).name
-        if vct_poi.suffix.lower() == ".shp":
-            for suffix in [".shp", ".shx", ".dbf", ".prj", ".cpg"]:
-                part = vct_poi.with_suffix(suffix)
-                if part.exists():
-                    part.unlink()
-        elif vct_poi.exists():
-            vct_poi.unlink()
+        delete_vector(vct_poi)
 
         gdf_poi.to_file(vct_poi)
         self.vct_poi = vct_poi
@@ -1599,7 +1439,7 @@ class PostProcess(Factory):
         else:
             gdf_buffers = gdf_buffers.to_crs(self.epsg)
 
-        id_column = self._infer_polygon_id_column(gdf_buffers)
+        id_column = infer_id_column(gdf_buffers)
         if id_column is not None:
             gdf_buffers = gdf_buffers[gdf_buffers[id_column] > 0].copy()
             exid_offset = 2**14
@@ -1619,7 +1459,7 @@ class PostProcess(Factory):
             gdf_buffers["id"] = np.arange(1, len(gdf_buffers) + 1)
 
         vct_buffers = self.postprocessing_folder / Path(filename).name
-        self._unlink_vector_dataset(vct_buffers)
+        delete_vector(vct_buffers)
         gdf_buffers.to_file(vct_buffers, spatial_index="YES")
 
         self._set_vector_from_input(
@@ -1631,66 +1471,6 @@ class PostProcess(Factory):
             ensure_internal_id=False,
         )
         return vct_buffers
-
-    def _infer_point_id_column(self, gdf, requested=None):
-        """Infer a point id column from a point GeoDataFrame.
-
-        Parameters
-        ----------
-        gdf : geopandas.GeoDataFrame
-            Point GeoDataFrame to inspect.
-        requested : str, optional
-            Explicit column name to use. Must exist in ``gdf``.
-
-        Returns
-        -------
-        str
-            Name of the inferred or requested id column.
-
-        Raises
-        ------
-        ValueError
-            If ``requested`` is not found or no id column can be inferred.
-        """
-        if requested is not None:
-            if requested not in gdf.columns:
-                msg = f"Requested id_column '{requested}' not found in point vector."
-                raise ValueError(msg)
-            return requested
-
-        for candidate in [
-            "id",
-            "ID",
-            "target_id",
-            "poi_id",
-            "priority_id",
-            "priority_i",
-            "NR",
-            "nr",
-        ]:
-            if candidate in gdf.columns:
-                return candidate
-
-        msg = "No id column found in point vector. Please provide 'id_column'."
-        raise ValueError(msg)
-
-    def _infer_polygon_id_column(self, gdf):
-        """Infer an id column from a polygon GeoDataFrame.
-
-        Parameters
-        ----------
-        gdf : geopandas.GeoDataFrame
-            Polygon GeoDataFrame to inspect.
-
-        Returns
-        -------
-        str or None
-            Name of the inferred id column, or ``None`` if not found.
-        """
-        for candidate in ["id", "ID", "buffer_id", "NR", "nr", "VALUE"]:
-            if candidate in gdf.columns:
-                return candidate
-        return None
 
     def _add_river_overlay(self, ax, river_color="#1f78b4"):
         """Plot river raster cells as a fixed-color overlay.
@@ -1952,7 +1732,7 @@ class PostProcess(Factory):
         cmap=None,
         legend=False,
         legend_kwds=None,
-        show_labels=True,
+        show_labels=False,
         label_column=None,
         label_color="black",
         label_fontsize=8,
@@ -1984,7 +1764,7 @@ class PostProcess(Factory):
             Whether to display a legend.
         legend_kwds : dict, optional
             Legend keyword arguments.
-        show_labels : bool, default True
+        show_labels : bool, default False
             Whether to annotate feature labels.
         label_column : str, optional
             Column to use for labels (default ``"id"``).
@@ -2098,39 +1878,6 @@ class PostProcess(Factory):
             )
 
         vector_obj.plot = plot
-
-    def _infer_subcatchment_label_column(self, gdf, preferred=None):
-        """Infer a label column for subcatchment polygons.
-
-        Parameters
-        ----------
-        gdf : geopandas.GeoDataFrame
-            GeoDataFrame to inspect.
-        preferred : str, optional
-            Preferred column name to check first.
-
-        Returns
-        -------
-        str or None
-            Name of the inferred label column, or ``None`` if not found.
-        """
-        if preferred is not None and preferred in gdf.columns:
-            return preferred
-
-        for candidate in [
-            "id",
-            "ID",
-            "target_id",
-            "VALUE",
-            "buffer_id",
-            "poi_id",
-            "priority_id",
-            "NR",
-            "nr",
-        ]:
-            if candidate in gdf.columns:
-                return candidate
-        return None
 
     def _annotate_subcatchment_labels(
         self,
@@ -2253,7 +2000,7 @@ class PostProcess(Factory):
         ax,
         overlay_obj,
         show_overlay=True,
-        show_labels=True,
+        show_labels=False,
         id_column=None,
         point_labels=False,
         label_color="black",
@@ -2271,7 +2018,7 @@ class PostProcess(Factory):
             Overlay vector object with a ``geodata`` GeoDataFrame.
         show_overlay : bool, default True
             Whether to display the overlay.
-        show_labels : bool, default True
+        show_labels : bool, default False
             Whether to annotate feature labels.
         id_column : str, optional
             Column name containing feature ids for labels.
@@ -2333,7 +2080,7 @@ class PostProcess(Factory):
         ax=None,
         column="id",
         show_river=True,
-        show_labels=True,
+        show_labels=False,
         river_color="#1f78b4",
         alpha=0.6,
         edgecolor="white",
@@ -2355,7 +2102,7 @@ class PostProcess(Factory):
             Column to use for feature coloring.
         show_river : bool, default True
             Whether to overlay the river network.
-        show_labels : bool, default True
+        show_labels : bool, default False
             Whether to annotate subcatchment labels.
         river_color : str, default "#1f78b4"
             Color for the river overlay.
@@ -2401,9 +2148,11 @@ class PostProcess(Factory):
             )
 
         if show_labels:
-            label_column = self._infer_subcatchment_label_column(
-                subcatchments_obj.geodata,
-                preferred=column,
+            gdf_subcatchments = subcatchments_obj.geodata
+            label_column = (
+                column
+                if column in gdf_subcatchments.columns
+                else infer_id_column(gdf_subcatchments)
             )
             self._annotate_subcatchment_labels(
                 ax,
@@ -2437,7 +2186,7 @@ class PostProcess(Factory):
             column="id",
             show_river=True,
             show_buffers=True,
-            show_labels=True,
+            show_labels=False,
             fill_subcatchments=True,
             hide_largest=False,
             zoom_to_subcatchments=False,
@@ -2559,7 +2308,7 @@ class PostProcess(Factory):
                 "Point",
                 flag_clip=False,
             )
-            self._ensure_vector_id_column(target_vector_obj)
+            target_vector_obj.ensure_id_column()
             target_name = Path(target_input).stem
 
         gdf = target_vector_obj.geodata
@@ -2594,7 +2343,7 @@ class PostProcess(Factory):
             ax=None,
             column="id",
             show_river=True,
-            show_labels=True,
+            show_labels=False,
             river_color="#1f78b4",
             poi_color="red",
             poi_markersize=35,
@@ -2634,23 +2383,6 @@ class PostProcess(Factory):
             )
 
         subcatchments_obj.plot = plot
-
-    def _unlink_vector_dataset(self, vector_path):
-        """Remove an existing vector dataset before re-writing it.
-
-        Parameters
-        ----------
-        vector_path : str or pathlib.Path
-            Path to the vector file (shapefile or other format).
-        """
-        vector_path = Path(vector_path)
-        if vector_path.suffix.lower() == ".shp":
-            for suffix in [".shp", ".shx", ".dbf", ".prj", ".cpg", ".qix", ".mshp"]:
-                part = vector_path.with_suffix(suffix)
-                if part.exists():
-                    part.unlink()
-        elif vector_path.exists():
-            vector_path.unlink()
 
     def _delineate_target_ids(self, arr_target_ids, routing_table, individually=True):
         """Delineate the subcatchments draining to target pixels.
@@ -2829,7 +2561,7 @@ class PostProcess(Factory):
             )
         else:
             vector_obj, _, _ = self._resolve_point_vector_target(target_input)
-            id_column = self._infer_point_id_column(vector_obj.geodata, id_column)
+            id_column = infer_id_column(vector_obj.geodata, id_column, required=True)
             arr_target_ids = vector_obj.rasterize(
                 self.modelinput.compositelanduse.file_path,
                 self.epsg,
@@ -2861,7 +2593,7 @@ class PostProcess(Factory):
             self.postprocessing_folder
             / f"{Path(vector_obj.file_path).stem}_subcatchments.shp"
         )
-        self._unlink_vector_dataset(vct_subcatchments)
+        delete_vector(vct_subcatchments)
         gdf_subcatchments.to_file(vct_subcatchments, spatial_index="YES")
         vector_obj.vct_subcatchments = self.vector_factory(
             vct_subcatchments, "Polygon", flag_clip=False
@@ -3005,11 +2737,7 @@ class PostProcess(Factory):
             raise ValueError(msg)
 
         arr_priority = self._select_priority_subcatchment_raster(source)
-        nodata = self.rp.nodata
-        valid_mask = (
-            ~np.isnan(arr_priority) if pd.isna(nodata) else arr_priority != nodata
-        )
-        if not np.any(valid_mask):
+        if not np.any(_priority_valid_mask(arr_priority, self.rp.nodata)):
             msg = "No valid source values found for identifying priority subcatchments."
             raise ValueError(msg)
 
@@ -3036,8 +2764,8 @@ class PostProcess(Factory):
 
     def identify_priority_areas(
         self,
-        source="sedi_out",
-        approach="n",
+        source,
+        approach,
         nmax=10,
         threshold=50,
     ):
@@ -3045,16 +2773,16 @@ class PostProcess(Factory):
 
         Parameters
         ----------
-        source: str, default "sedi_out"
+        source: str
             Raster source used to rank priority subcatchments. Supported values:
             "sedi_out", "sedi_export", "sedi_export + sewer_in". ``source="sedi_out"``
             only supports ``approach="n"`` (see ``approach``).
-        approach: str, default "n"
+        approach: str
             Selection approach for priority subcatchments.
 
             - "n": select top ``nmax`` subcatchments.
             - "percentage": select subcatchments until cumulative selected load
-              exceeds ``threshold`` (%). Not available for ``source="sedi_out"``.
+              reaches ``threshold`` (%). Not available for ``source="sedi_out"``.
         nmax: int, default 10
             Maximum number of priority subcatchments for approach "n".
         threshold: float, default 50
@@ -3066,45 +2794,45 @@ class PostProcess(Factory):
         Algorithm to identify priority areas:
 
         1. Load source raster as an array.
-        2. Identify the pixel with the highest remaining source value.
-        3. Identify the subcatchment draining to that pixel.
-        4. Set all source values within that subcatchment to no_value, so it
-           cannot be picked again.
-        5. Repeat 2-4 until ``approach`` says to stop:
+        2. Identify the pixel(s) with the highest remaining source value (all
+           pixels tying on that value are picked in the same round).
+        3. Identify the subcatchment draining to every picked pixel.
+        4. Set all source values within these subcatchments to no_value, so
+           they cannot be picked again.
+        5. Repeat 2-4 until no valid source cells remain, or until
+           ``approach`` says to stop:
 
            - "n": stop after ``nmax`` subcatchments.
-           - "percentage": stop once cumulative selected load exceeds
+           - "percentage": stop once the cumulative selected load reaches
              ``threshold`` (%).
 
-        Subcatchments are delineated on ``routing_non_river`` (always
-        excludes river-sourced routing), or on ``routing_non_sinks`` (also
-        excludes sewer-sourced routing) when ``sewer_in`` is part of
-        ``source``. Since routing is single-direction (never dichotomous
-        for this delineation), two subcatchments can then only ever be
-        disjoint or nested, never partially overlapping.
-        For ``source="sedi_export"``/``"sedi_export + sewer_in"`` this means
-        priority subcatchments can never nest at all, so
-        ``approach="percentage"`` (only usable with those sources) never
-        needs to check for it.
+        Subcatchments are delineated on ``routing_non_river``. Sewer pixels
+        are not treated as sinks: only part of the sediment reaching a sewer
+        pixel enters the sewer, the rest is routed further downstream. Since
+        routing is single-direction (never dichotomous for this
+        delineation), two subcatchments can only ever be disjoint or nested,
+        never partially overlapping.
 
-        For ``source="sedi_out"`` (``approach="n"`` only), nesting can still
-        happen -- and not just from pixels tying on the exact same value:
-        since each priority's subcatchment is delineated as its own full
-        upstream contributing area, independent of what other rounds
-        already claimed, a *later*-found (lower-value) priority can turn
-        out to be hydrologically downstream of an *earlier*-found one,
-        making its subcatchment the parent of that earlier one's.
-        Whenever one priority's subcatchment (nearly) fully contains
-        another's, only the parent (outermost) subcatchment is kept, and
-        it is re-attributed to whichever point -- its own, or one of the
-        ones absorbed into it -- has the highest ranking value (ties
-        broken by the most downstream point); that value is also what the
-        final outputs are sorted on. See
-        :meth:`_drop_nested_priority_duplicates`. Dropping nested
-        duplicates can leave fewer than ``nmax`` priorities, so steps 2-4
-        are repeated with a higher round count until exactly ``nmax``
-        non-nested priorities are found or no more valid source cells
-        remain.
+        Step 4 guarantees a later pixel never lies *inside* an earlier
+        subcatchment, but it can lie *downstream* of one, making its
+        subcatchment the parent of the earlier one's. This can happen for
+        every source: for ``"sedi_out"`` any pixel can lie downstream of
+        another, for ``"sedi_export + sewer_in"`` a sewer pixel can lie
+        downstream of another sewer pixel. Whenever one priority's
+        subcatchment (nearly) fully contains another's, only the parent
+        (outermost) subcatchment is kept, and it is re-attributed to
+        whichever point -- its own, or one of the ones absorbed into it --
+        has the highest ranking value (ties broken by the most downstream
+        point); that value is also what the final outputs are sorted on. See
+        :meth:`_drop_nested_priority_duplicates`. For approach "n", dropping
+        nested duplicates can leave fewer than ``nmax`` priorities, so steps
+        2-4 are repeated with a higher round count until ``nmax`` non-nested
+        priorities are found or no more valid source cells remain.
+
+        For approach "percentage", the contribution ``perc`` (%) of every
+        priority is the source load within its (parent) subcatchment, divided
+        by the sum of all source values. ``cumperc`` is the running sum of
+        ``perc`` from highest to lowest ``source_val``.
 
         Outputs
         -------
@@ -3115,51 +2843,40 @@ class PostProcess(Factory):
           ``<postprocessing>/priority_points_subcatchments.shp``, exposed via
           ``self.vct_priority_points.vct_subcatchments``.
 
-        Both outputs carry the raster value that made each priority a
-        priority (highest remaining source value at the time it was picked)
-        in a ``source_val`` column, and are sorted from highest to lowest
-        ``source_val``.
+        Both outputs share an ``id`` column, carry the raster value that made
+        each priority a priority (highest remaining source value at the time
+        it was picked) in a ``source_val`` column, and are sorted (and
+        numbered 1..N) from highest to lowest ``source_val``. For approach
+        "percentage", both also carry the ``perc`` and ``cumperc`` columns
+        described above.
         """
         (
-            source_key,
+            _,
             approach_key,
             arr_priority,
             max_subcatchments,
             threshold_percentage,
         ) = self._resolve_priority_area_params(source, approach, nmax, threshold)
 
-        include_sewer_in_source = source_key in [
-            "sedi_export+sewer_in",
-            "sediexport+sewerin",
-        ]
-        priority_routing_table = (
-            self.routing_non_sinks.file_path
-            if include_sewer_in_source
-            else self.routing_non_river.file_path
-        )
-
+        priority_routing_table = self.routing_non_river.file_path
         tempfolder = self._workflow_subdir("priority")
         valid = _priority_valid_mask(arr_priority, self.rp.nodata)
         selection = {
             "arr": arr_priority.copy(),
-            "total": arr_priority[valid].sum(),
+            "arr_load": np.where(valid, arr_priority, 0.0).astype(np.float64),
+            "total": arr_priority[valid].sum(dtype=np.float64),
             "cumulative": 0.0,
             "rounds": 0,
             "exhausted": False,
             "points": [],
         }
 
-        # Approach "percentage" is only ever used with sources that are
-        # guaranteed nesting-free (see docstring), so it skips the nesting
-        # check and the retry-until-nmax loop entirely.
         nrounds = max_subcatchments
         while True:
             self._select_priority_points(
                 selection, priority_routing_table, nrounds, threshold_percentage
             )
-            self._write_priority_points(
-                selection, tempfolder, cumperc=approach_key == "percentage"
-            )
+            self._write_priority_points(selection, tempfolder)
             # the subcatchments are already delineated (and cached) while
             # selecting the points
             self.identify_subcatchments(
@@ -3168,11 +2885,11 @@ class PostProcess(Factory):
                 id_column="id",
                 routing_table=priority_routing_table,
             )
+            self._drop_nested_priority_duplicates("source_val")
 
             if approach_key != "n":
                 break
 
-            self._drop_nested_priority_duplicates("source_val")
             survivor_count = len(self.vct_priority_points.geodata)
             if survivor_count >= max_subcatchments or selection["exhausted"]:
                 # Either we have enough, or the search already exhausted all
@@ -3187,6 +2904,9 @@ class PostProcess(Factory):
             # parallel tributaries); keep only the top `nmax`.
             self._trim_priority_points_to_nmax("source_val", max_subcatchments)
 
+        self._set_priority_load_columns(
+            selection["total"], percentage=approach_key == "percentage"
+        )
         self._finalize_priority_outputs()
 
         # `tempfolder` only ever holds intermediate files: everything
@@ -3216,7 +2936,7 @@ class PostProcess(Factory):
         nrounds: int, optional
             Stop once ``nrounds`` rounds are done in total.
         threshold_percentage: float, optional
-            Stop once the cumulative selected source load exceeds this
+            Stop once the cumulative selected source load reaches this
             percentage of the total source load.
         """
         nodata = self.rp.nodata
@@ -3224,8 +2944,10 @@ class PostProcess(Factory):
         while True:
             if nrounds is not None and selection["rounds"] >= nrounds:
                 return
-            if threshold_percentage is not None and selection["points"]:
-                if selection["points"][-1]["cumperc"] >= threshold_percentage:
+            if threshold_percentage is not None and selection["rounds"] > 0:
+                total = selection["total"]
+                cumperc = 100 * selection["cumulative"] / total if total != 0 else 0
+                if cumperc >= threshold_percentage:
                     return
             valid = _priority_valid_mask(arr, nodata)
             if not np.any(valid):
@@ -3243,19 +2965,22 @@ class PostProcess(Factory):
 
             # selected load of the round, overlap-safe on the raster cells
             mask_round = np.logical_or.reduce(list(masks.values()))
-            selection["cumulative"] += arr[mask_round & valid].sum()
-            total = selection["total"]
-            cumperc = 100 * selection["cumulative"] / total if total != 0 else np.nan
+            selection["cumulative"] += arr[mask_round & valid].sum(dtype=np.float64)
             arr[mask_round] = nodata
 
             points = RasterMemory(arr_target_ids, self.rp).to_points(column="id")
             points["source_val"] = source_value
-            points["cumperc"] = cumperc
-            columns = ["id", "source_val", "row", "col", "cumperc", "geometry"]
+            # source load within the full subcatchment of every point: once
+            # nested subcatchments are dropped, the remaining subcatchments are
+            # disjoint and their loads add up to the cumulative selected load
+            points["load"] = [
+                selection["arr_load"][masks[i]].sum() for i in points["id"]
+            ]
+            columns = ["id", "source_val", "row", "col", "load", "geometry"]
             selection["points"].extend(points[columns].to_dict("records"))
             selection["rounds"] += 1
 
-    def _write_priority_points(self, selection, folder, cumperc=False):
+    def _write_priority_points(self, selection, folder):
         """Write the selected priority points and set them as ``vct_priority_points``.
 
         Parameters
@@ -3264,17 +2989,13 @@ class PostProcess(Factory):
             Selection state, see :meth:`_select_priority_points`.
         folder: pathlib.Path
             Folder to write the points to.
-        cumperc: bool, default False
-            Keep the cumulative selected source load (%) as ``cumperc``.
         """
         gdf_points = gpd.GeoDataFrame(
             selection["points"], geometry="geometry", crs=self.epsg
         )
-        if not cumperc:
-            gdf_points = gdf_points.drop(columns="cumperc")
 
         vct_points = folder / "priority_points.shp"
-        self._unlink_vector_dataset(vct_points)
+        delete_vector(vct_points)
         gdf_points.to_file(vct_points, spatial_index="YES")
         self.vct_priority_points = vct_points
 
@@ -3366,8 +3087,10 @@ class PostProcess(Factory):
             tied_ids = member_values.index[member_values == member_values.max()]
             best_id = max(tied_ids, key=lambda i: geom_by_id[i].area)
             best_row = points_by_id.loc[best_id]
+            # the parent subcatchment keeps its own load, which includes the
+            # load of the subcatchments absorbed into it
             for col in gdf_points.columns:
-                if col != "id":
+                if col not in ["id", "load"]:
                     gdf_points.loc[keep_id, col] = best_row[col]
 
         gdf_points = gdf_points.sort_values(value_column, ascending=False).reset_index(
@@ -3429,12 +3152,41 @@ class PostProcess(Factory):
         gdf_points = gdf_points.sort_values(value_column, ascending=False).head(nmax)
         self._sync_priority_subcatchments_and_renumber(gdf_points)
 
+    def _set_priority_load_columns(self, total_load, percentage=False):
+        """Replace the ``load`` of the priority points by ``perc`` and ``cumperc``.
+
+        ``perc`` is the load of a priority as percentage of ``total_load``,
+        ``cumperc`` the running sum of ``perc`` from highest to lowest
+        ``source_val``. Both are only added for approach "percentage"; the
+        ``load`` column itself is always dropped.
+
+        Parameters
+        ----------
+        total_load: float
+            Sum of all valid source values.
+        percentage: bool, default False
+            Add the ``perc`` and ``cumperc`` columns (approach "percentage").
+        """
+        points_obj = self.vct_priority_points
+        gdf_points = points_obj.geodata.sort_values(
+            ["source_val", "id"], ascending=[False, True]
+        ).reset_index(drop=True)
+        if percentage:
+            load = gdf_points["load"].astype(np.float64)
+            if total_load != 0:
+                gdf_points["perc"] = 100 * load / total_load
+            else:
+                gdf_points["perc"] = np.nan
+            gdf_points["cumperc"] = gdf_points["perc"].cumsum()
+        points_obj.geodata = gdf_points.drop(columns="load")
+
     def _finalize_priority_outputs(self):
         """Sort priority points/subcatchments by selection value and persist.
 
         Every priority point carries the raster value that made it a priority
-        as ``source_val`` (and for approach "percentage" the cumulative
-        selected source load as ``cumperc``). These columns are copied onto
+        as ``source_val`` (and for approach "percentage" the contribution
+        ``perc`` and the cumulative contribution ``cumperc``, see
+        :meth:`_set_priority_load_columns`). These columns are copied onto
         each priority's matching subcatchment (joined on the shared ``id``
         column), so both outputs expose the same values. Both are then sorted
         from highest to lowest ``source_val`` and written to their final,
@@ -3444,28 +3196,28 @@ class PostProcess(Factory):
         subcatchments_obj = points_obj.vct_subcatchments
 
         gdf_points = points_obj.geodata.sort_values(
-            "source_val", ascending=False
+            ["source_val", "id"], ascending=[False, True]
         ).reset_index(drop=True)
         old_points_path = Path(points_obj.file_path)
 
         gdf_sub = subcatchments_obj.geodata.copy()
-        for column in ["source_val", "cumperc"]:
+        for column in ["source_val", "perc", "cumperc"]:
             if column in gdf_points.columns:
                 gdf_sub[column] = gdf_sub["id"].map(gdf_points.set_index("id")[column])
-        gdf_sub = gdf_sub.sort_values("source_val", ascending=False).reset_index(
-            drop=True
-        )
+        gdf_sub = gdf_sub.sort_values(
+            ["source_val", "id"], ascending=[False, True]
+        ).reset_index(drop=True)
         old_subcatchments_path = Path(subcatchments_obj.file_path)
 
         points_path = self.postprocessing_folder / "priority_points.shp"
-        self._unlink_vector_dataset(old_points_path)
+        delete_vector(old_points_path)
         gdf_points.to_file(points_path, spatial_index="YES")
         self.vct_priority_points = points_path
 
         subcatchments_path = (
             self.postprocessing_folder / "priority_points_subcatchments.shp"
         )
-        self._unlink_vector_dataset(old_subcatchments_path)
+        delete_vector(old_subcatchments_path)
         gdf_sub.to_file(subcatchments_path, spatial_index="YES")
         self.vct_priority_subcatchments = subcatchments_path
 
@@ -3760,7 +3512,7 @@ class PostProcess(Factory):
             )
             file_path = getattr(elements, "file_path", None)
             if file_path is not None:
-                self._unlink_vector_dataset(file_path)
+                delete_vector(file_path)
                 elements.geodata.to_file(file_path, spatial_index="YES")
         else:
             setattr(elements, attribute_name, df)
@@ -3788,13 +3540,13 @@ class PostProcess(Factory):
         arr_sewer_in = _raster_values(self.modeloutput.sewer_in.arr, nodata)
         arr_sedi_export = _raster_values(self.modeloutput.sedi_export.arr, nodata)
 
-        # sediment carried by every routing arrow (routing is 1-based)
+        # sediment carried by every routing vector (routing is 1-based)
         df_routing = self.modeloutput.routing
         rows_source = df_routing["row"].to_numpy() - 1
         cols_source = df_routing["col"].to_numpy() - 1
         ids_source = arr_ids[rows_source, cols_source]
         sedi_out_source = arr_sedi_out[rows_source, cols_source]
-        lst_arrows = []
+        lst_vectors = []
         for i in (1, 2):
             cond = (
                 (df_routing[f"target{i}col"] != -99) & (df_routing[f"part{i}"] > 0)
@@ -3803,7 +3555,7 @@ class PostProcess(Factory):
                 df_routing.loc[cond, f"target{i}row"].to_numpy() - 1,
                 df_routing.loc[cond, f"target{i}col"].to_numpy() - 1,
             ]
-            lst_arrows.append(
+            lst_vectors.append(
                 pd.DataFrame(
                     {
                         "id_source": ids_source[cond],
@@ -3813,12 +3565,12 @@ class PostProcess(Factory):
                     }
                 )
             )
-        df_arrows = pd.concat(lst_arrows, ignore_index=True)
+        df_vectors = pd.concat(lst_vectors, ignore_index=True)
 
-        # select arrows crossing an element border
-        df_arrows = df_arrows[df_arrows["id_source"] != df_arrows["id_target"]]
-        sedi_in = df_arrows.groupby("id_target")["sedi"].sum()
-        sedi_out = df_arrows.groupby("id_source")["sedi"].sum()
+        # select routing vectors crossing an element border
+        df_vectors = df_vectors[df_vectors["id_source"] != df_vectors["id_target"]]
+        sedi_in = df_vectors.groupby("id_target")["sedi"].sum()
+        sedi_out = df_vectors.groupby("id_source")["sedi"].sum()
 
         df_pixels = pd.DataFrame(
             {
@@ -3875,8 +3627,8 @@ class PostProcess(Factory):
         An element is a group of pixels with the same id. Only positive ids
         are considered: pixels (or polygons) with a zero, negative or nodata id
         do not belong to an element. The sediment flowing in and out of an
-        element is derived from the routing arrows that cross the element
-        border (source id != target id): every arrow carries the ``sedi_out``
+        element is derived from the routing vectors that cross the element
+        border (source id != target id): every routing vector carries the ``sedi_out``
         of its source pixel multiplied by its ``part``. Next to this netto
         erosion and deposition, the gross erosion and deposition are the sums
         of the erosion and deposition of all pixels in the element
@@ -3933,10 +3685,10 @@ class PostProcess(Factory):
             - *npixels* (int): number of pixels of the element
             - *area* (float): area of the element (m²)
             - *sedi_in* (float): sediment flowing into the element, i.e.
-              carried by the routing arrows from pixels outside the element to
+              carried by the routing vectors from pixels outside the element to
               pixels in the element (kg)
             - *sedi_out* (float): sediment flowing out of the element, i.e.
-              carried by the routing arrows from pixels in the element to
+              carried by the routing vectors from pixels in the element to
               pixels outside the element (kg)
             - *sewer_in* (float): sediment entering the sewer in the element
               (kg)
@@ -4384,7 +4136,7 @@ def couple_sedi_out_routing(vct_routing, rst_sedi_out, epsg, cols_out=None):
         see :func:`pywatemsedem.io.modeloutput.make_routing_vct`. Columns
         added:
 
-        - *sedi_out* (float): sediment carried by this specific arrow, i.e. the
+        - *sedi_out* (float): sediment carried by this specific routing vector, i.e. the
           total sediment leaving the source pixel multiplied by ``part``.
     """
     gdf_routing = gpd.read_file(vct_routing)
@@ -4399,9 +4151,9 @@ def couple_sedi_out_routing(vct_routing, rst_sedi_out, epsg, cols_out=None):
         df_sedi_out[["col", "row", "sedi_out"]], on=["col", "row"], how="left"
     )
 
-    # Each row is a single (source -> target) arrow; sedi_out on the raster is
+    # Each row is a single (source -> target) routing vector; sedi_out on the raster is
     # the total leaving the source pixel, so multiply by 'part' to get the
-    # amount carried by this arrow specifically.
+    # amount carried by this routing vector specifically.
     gdf_routing["sedi_out"] = gdf_routing["sedi_out"] * gdf_routing["part"]
 
     gdf_routing = gdf_routing.set_crs(epsg, allow_override=True)

@@ -1194,6 +1194,9 @@ def test_identify_priority_areas(
     assert subcatchment_values == sorted(subcatchment_values, reverse=True)
 
     if approach == "n":
+        for gdf in [priority_points.geodata, priority_subcatchments.geodata]:
+            assert "perc" not in gdf.columns
+            assert "cumperc" not in gdf.columns
         assert len(priority_points.geodata) == nmax
         assert len(priority_subcatchments.geodata) == nmax
         assert priority_points.geodata["id"].nunique() == nmax
@@ -1203,23 +1206,37 @@ def test_identify_priority_areas(
     else:
         assert len(priority_points.geodata) >= 1
         assert len(priority_subcatchments.geodata) >= 1
-        assert "cumperc" in priority_points.geodata.columns
-        assert "cumperc" in priority_subcatchments.geodata.columns
-
-        cumperc = pd.to_numeric(
-            priority_points.geodata.sort_values("id")["cumperc"], errors="coerce"
-        )
-        # every priority has a cumulative contribution, increasing with the
-        # priority order, and only the last round exceeds the threshold
-        # (tied points of one round share their cumulative contribution)
-        assert not cumperc.isna().any()
-        assert cumperc.is_monotonic_increasing
-        assert (cumperc >= 0).all()
-        assert (cumperc <= 100).all()
+        # Every priority carries its own contribution, with `cumperc` its
+        # running sum from highest to lowest selection value.
+        perc = priority_points.geodata["perc"].astype(float)
+        cumperc = priority_points.geodata["cumperc"].astype(float)
+        assert not perc.isna().any()
+        assert (perc > 0).all()
+        np.testing.assert_allclose(cumperc, perc.cumsum())
+        assert (cumperc <= 100 + 1e-9).all()
+        for column in ["perc", "cumperc"]:
+            np.testing.assert_allclose(
+                priority_subcatchments.geodata[column].astype(float),
+                priority_points.geodata[column].astype(float),
+            )
+        # Only the last selection round reaches the threshold: the points of
+        # earlier rounds (with a higher selection value) stay below it.
+        source_val = priority_points.geodata["source_val"].astype(float)
         assert cumperc.iloc[-1] >= float(threshold)
-        assert (cumperc[cumperc < cumperc.iloc[-1]] < float(threshold)).all()
-        np.testing.assert_allclose(
-            priority_subcatchments.geodata.sort_values("id")["cumperc"], cumperc
+        assert (cumperc[source_val > source_val.iloc[-1]] < float(threshold)).all()
+
+
+def test_identify_priority_areas_sedi_out_percentage_not_supported(postprocess_obj):
+    """Test that approach "percentage" is rejected for source "sedi_out".
+
+    Parameters
+    ----------
+    postprocess_obj: pywatemsedem.postprocess.PostProcess
+        Function-scoped PostProcess fixture configured on test data.
+    """
+    with pytest.raises(ValueError, match="only supports approach='n'"):
+        postprocess_obj.identify_priority_areas(
+            source="sedi_out", approach="percentage", threshold=10
         )
 
 

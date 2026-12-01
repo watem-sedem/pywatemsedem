@@ -19,7 +19,6 @@ from pywatemsedem.geo.utils import (
     check_raster_properties_raster_with_template,
     clean_up_tempfiles,
     create_filename,
-    create_spatial_index,
     execute_saga,
     load_raster,
     mask_array_with_val,
@@ -2134,8 +2133,6 @@ def run_saga_make_routing_shp_cmd(txt_routing, rst_prckrt, vct_out, rstparams=No
     epsg = _get_epsg_for_routing_vector(rstparams=rstparams, rst_prckrt=rst_prckrt)
     _set_vector_epsg(vct_out, epsg)
 
-    create_spatial_index(vct_out)
-
 
 def define_subcatchments_saga(
     rst_in,
@@ -2191,7 +2188,6 @@ def define_subcatchments_saga(
 
     execute_saga(cmd_args)
     raster_to_polygon(rst_subcatchments, vct_subcatchments)
-    create_spatial_index(vct_subcatchments)
     gdf_subcatchments = gpd.read_file(vct_subcatchments)
     gdf_subcatchments.drop(columns=["ID", "NAME"], inplace=True)
     gdf_subcatchments["VALUE"] = gdf_subcatchments["VALUE"].astype("int32")
@@ -2232,52 +2228,6 @@ def remove_river_routing(df_routing):
     df_routing.drop(columns=cols, inplace=True)
 
     return df_routing
-
-
-def compute_efficiency_buffers(rst_buffer, rst_sedi_in, rst_sedi_out):
-    """Compute efficiency per buffer
-
-    This function calculates the incoming and outgoing sediment per buffer.
-    The deposition is computed by substracting the outgoing from the ingoing
-    sediment.
-
-    Parameters
-    ----------
-    rst_buffer: str or pathlib.Path | str
-        File path of buffer raster with buffer id's
-    rst_sedi_in: str or ppathlib.Path | str
-        File path of WaTEM/SEDEM sedi_in raster, incoming sediment per pixel
-    rst_sedi_out: str or pathlib.Path | str
-        File path of WaTEM/SEDEM sedi_out raster, outgoing sediment per pixel
-
-    Returns
-    -------
-    df_output: pandas.DataFrame
-        Holding results of mass balance of buffers.
-
-        - *buf_id* (float): id of the buffer (as in the buffer raster)
-        - *sedi_in* (float): total incoming sediment in the buffer.
-        - *sedi_out* (float): total outgoing sediment in the buffer.
-        - *buff_sed* (float): amount sediment deposited in the buffer.
-    """
-    arr_buffers, profile = load_raster(rst_buffer)
-    arr_sedi_in, _ = load_raster(rst_sedi_in)
-    arr_sedi_out, _ = load_raster(rst_sedi_out)
-
-    df_out = pd.DataFrame(columns=["NR", "sedi_in", "sedi_out", "buff_sed"])
-    condition = (arr_buffers < 2**14) & (arr_buffers > 0)
-    arr_unique_buffer = np.unique(arr_buffers[condition])
-    for buf_id in arr_unique_buffer:
-        arr_sedi_in_buffer = np.sum(arr_sedi_in[arr_buffers == buf_id])
-        arr_sedi_out_buffer = np.sum(arr_sedi_out[arr_buffers == buf_id])
-        arr_deposition = arr_sedi_in_buffer - arr_sedi_out_buffer
-        df_out.loc[df_out.shape[0] + 1] = [
-            buf_id,
-            arr_sedi_in_buffer,
-            arr_sedi_out_buffer,
-            arr_deposition,
-        ]
-    return df_out
 
 
 def open_txt_routing_file(txt_routing):
