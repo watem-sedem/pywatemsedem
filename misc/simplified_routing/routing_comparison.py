@@ -203,7 +203,8 @@ def postprocess_grass_strips(scenario, modeloutput):
     postprocess = PostProcess(
         scenario.ini,
         scenario.sfolder.postprocessing_folder,
-        modeloutput.epsg,
+        modeloutput._epsg_code,
+
     )
     postprocess.vct_grass_strips = scenario.vct_grass_strips.file_path
     postprocess.process_grass_strips()
