@@ -1031,9 +1031,9 @@ def polygons_to_raster(vct_polygon, rst_out, rst_template, field, dtype):
     Uses and relies on saga_cmd CLI
 
     """
-    cmd_args = ["saga_cmd", SAGA_FLAGS, "grid_gridding", "0"]
-    cmd_args += ["-INPUT", str(vct_polygon), "-FIELD", str(field)]
-    cmd_args += ["-OUTPUT", "2", "-POLY_TYPE", "1"]
+    cmd_args = ["saga_cmd", SAGA_FLAGS, "grid_gridding", "9"]
+    cmd_args += ["-POLYGONS", str(vct_polygon), "-FIELD", str(field)]
+    cmd_args += ["-OUTPUT", "1", "-MULTIPLE", "1"]
     grid_type = None
     if dtype == "integer":
         grid_type = "4"  # "signed 2 byte integer"
