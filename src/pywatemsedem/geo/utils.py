@@ -10,14 +10,16 @@ validation and type checking to ensure that the functions are used correctly.
 """
 
 # Standard libraries
+import atexit
 import logging
 import random
+import shutil
 import string
 import subprocess
 import tempfile
 import time
 from copy import deepcopy
-from functools import wraps
+from functools import lru_cache, wraps
 from pathlib import Path
 
 import geopandas as gpd
@@ -1643,7 +1645,24 @@ def define_extent_from_vct(
     return rp
 
 
-def create_filename(suffix, directory=Path("tempfiles_pywatemsedem")):
+@lru_cache(maxsize=None)
+def get_temporary_directory():
+    """Get the temporary directory of the current Python session
+
+    The directory is created in the temporary folder of the system the first time this
+    function is called, and removed when Python exits.
+
+    Returns
+    -------
+    pathlib.Path
+    """
+    directory = Path(tempfile.mkdtemp(prefix="pywatemsedem_"))
+    atexit.register(shutil.rmtree, directory, ignore_errors=True)
+
+    return directory
+
+
+def create_filename(suffix, directory=None):
     """Create temporary filename in a dedicated directory
 
     Create directory if it does not exist
@@ -1653,12 +1672,16 @@ def create_filename(suffix, directory=Path("tempfiles_pywatemsedem")):
     Parameters
     ----------
     suffix: str
-    directory: pathlib.Path, default 'tempfiles_pywatemsedem'
+    directory: pathlib.Path, default None
+        If None, the temporary directory of the current Python session is used, see
+        :func:`pywatemsedem.geo.utils.get_temporary_directory`.
 
     Returns
     -------
     pathlib.Path
     """
+    if directory is None:
+        directory = get_temporary_directory()
     directory.mkdir(exist_ok=True)
     timestamp = int(time.time())
     chars = string.ascii_letters + string.digits
